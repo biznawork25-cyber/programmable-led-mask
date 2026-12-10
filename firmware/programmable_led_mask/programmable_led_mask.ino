@@ -74,7 +74,7 @@ constexpr float DEFAULT_MIC_FULL_SCALE = 320.0f;
 constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
 constexpr float BATTERY_LOW_WARNING_V = 4.6f;
 constexpr float BATTERY_CRITICAL_V = 4.4f;
-constexpr char FIRMWARE_VERSION_TEXT[] = "1.1.0";
+constexpr char FIRMWARE_VERSION_TEXT[] = "1.1.1";
 
 CRGB leds[LED_COUNT];
 WebServer server(80);
@@ -212,9 +212,9 @@ const slider=document.querySelector('#brightness');slider.addEventListener('inpu
 const controls=['cap','tiltThreshold','hysteresis','micGate','micScale','blink'];
 function showValue(id,value){document.querySelector('#'+id+'Value').textContent=value}
 function setControl(id,value,label){const el=document.querySelector('#'+id);if(document.activeElement!==el)el.value=value;showValue(id,label)}
-async function saveTuning(){const q=new URLSearchParams({cap:document.querySelector('#cap').value,tilt:document.querySelector('#tiltThreshold').value,hysteresis:document.querySelector('#hysteresis').value,micGate:document.querySelector('#micGate').value,micScale:document.querySelector('#micScale').value,blink:document.querySelector('#blink').value,color:document.querySelector('#color').value.slice(1)});await fetch('/settings',{method:'POST',body:q})}
+async function saveTuning(){const q=new URLSearchParams({cap:document.querySelector('#cap').value,tilt:document.querySelector('#tiltThreshold').value,hysteresis:document.querySelector('#hysteresis').value,micGate:document.querySelector('#micGate').value,micScale:document.querySelector('#micScale').value,blink:document.querySelector('#blink').value});await fetch('/settings',{method:'POST',body:q})}
 controls.forEach(id=>{const el=document.querySelector('#'+id);el.addEventListener('input',()=>{const v=el.value;showValue(id,id==='blink'?(Number(v)/1000).toFixed(1)+' s':id==='tiltThreshold'||id==='hysteresis'?v+'°':v)});el.addEventListener('change',saveTuning)});
-document.querySelector('#color').addEventListener('change',saveTuning);document.querySelector('#calibrate').addEventListener('click',()=>fetch('/calibrate',{method:'POST'}));document.querySelector('#reboot').addEventListener('click',()=>fetch('/reboot',{method:'POST'}));document.querySelector('#sleep').addEventListener('click',()=>fetch('/sleep',{method:'POST'}));
+document.querySelector('#color').addEventListener('change',()=>fetch('/settings',{method:'POST',body:new URLSearchParams({color:document.querySelector('#color').value.slice(1)})}));document.querySelector('#calibrate').addEventListener('click',()=>fetch('/calibrate',{method:'POST'}));document.querySelector('#reboot').addEventListener('click',()=>fetch('/reboot',{method:'POST'}));document.querySelector('#sleep').addEventListener('click',()=>fetch('/sleep',{method:'POST'}));
 document.querySelector('#presets').innerHTML=Array.from({length:5},(_,i)=>`<div class="reading">Preset ${i+1}<br><button class="action" data-slot="${i+1}" data-preset="save">Save</button><button class="action" data-slot="${i+1}" data-preset="load">Load</button></div>`).join('');document.querySelectorAll('[data-preset]').forEach(b=>b.addEventListener('click',()=>fetch(`/preset?slot=${b.dataset.slot}&action=${b.dataset.preset}`)));
 function update(s){document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';soundLevel.textContent=Math.round(s.sound*100/255)+'%'+(s.soundFault?' · mic fault':'');tilt.textContent=s.imu?(s.glitch?'GLITCH':'upright'):'IMU unavailable';document.querySelector('#rawTilt').textContent=s.imu?s.roll.toFixed(1)+'°':'--';document.querySelector('#battery').textContent=s.batteryReady?s.battery.toFixed(2)+' V':'not detected';document.querySelector('#batteryState').textContent=s.batteryReady?Math.round(s.batteryPercent)+'%'+(s.battery<4.6?' · low':''):'check divider';document.querySelector('#fps').textContent=s.fps;document.querySelector('#version').textContent='v'+s.version;document.querySelector('#uptime').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime%3600/60)+'m';document.querySelector('#connection').textContent=s.sta?'Wi-Fi + AP':'AP fallback';slider.max=s.cap;if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / '+s.cap}setControl('cap',s.cap,s.cap);setControl('tiltThreshold',s.tiltEnter,s.tiltEnter+'°');setControl('hysteresis',s.tiltEnter-s.tiltExit,(s.tiltEnter-s.tiltExit)+'°');setControl('micGate',s.micGate,s.micGate);setControl('micScale',s.micScale,s.micScale);setControl('blink',s.blink,(s.blink/1000).toFixed(1)+' s');if(document.activeElement!==document.querySelector('#color'))document.querySelector('#color').value=s.color}
 let socket;function connectSocket(){socket=new WebSocket('ws://'+location.hostname+':81/');socket.onopen=()=>status.textContent='Live';socket.onmessage=event=>{try{update(JSON.parse(event.data))}catch(error){status.textContent='Invalid status'}};socket.onclose=()=>{status.textContent='Polling';setTimeout(connectSocket,2500)}}
@@ -313,9 +313,22 @@ void handleBrightness() {
 }
 
 String statusJson() {
-  const CRGB currentColor = modeColor();
+  uint32_t pickerRgb = savedModeColorEnabled[currentMode] ? savedModeColors[currentMode] : 0x5AFF96;
+  if (!savedModeColorEnabled[currentMode]) {
+    switch (currentMode) {
+      case 1: pickerRgb = 0xFF1812; break;
+      case 2: pickerRgb = 0x23E6BE; break;
+      case 3: pickerRgb = 0xD22DFF; break;
+      case 4: pickerRgb = 0xFF7D12; break;
+      case 5: pickerRgb = 0xD22DFF; break;
+      default: break;
+    }
+  }
   char colorText[7];
-  snprintf(colorText, sizeof(colorText), "%02x%02x%02x", currentColor.r, currentColor.g, currentColor.b);
+  snprintf(colorText, sizeof(colorText), "%02x%02x%02x",
+           static_cast<unsigned int>((pickerRgb >> 16) & 0xFF),
+           static_cast<unsigned int>((pickerRgb >> 8) & 0xFF),
+           static_cast<unsigned int>(pickerRgb & 0xFF));
   String json = "{\"mode\":" + String(currentMode) +
                 ",\"brightness\":" + String(currentBrightness) +
                 ",\"cap\":" + String(brightnessCap) +

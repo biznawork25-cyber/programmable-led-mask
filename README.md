@@ -68,7 +68,7 @@ PlatformIO uses `platformio_src/main.cpp` as its entry point; the Arduino IDE op
 
 ## GitHub releases
 
-The workflow at `.github/workflows/ci.yml` builds on pushes and pull requests. `.github/workflows/release.yml` builds and attaches firmware to a GitHub Release when a version tag such as `v1.1.0` is pushed.
+The workflow at `.github/workflows/ci.yml` builds on pushes and pull requests. `.github/workflows/release.yml` builds and attaches firmware to a GitHub Release when a version tag such as `v1.1.1` is pushed.
 
 ## Hardware-dependent and future integrations
 
