@@ -21,6 +21,8 @@ Connect battery positive to a 100 kOhm resistor, the resistor's other end to GPI
 
 The displayed percentage is a rough linear estimate from 4.4 V (empty warning region) to 5.6 V (freshly charged pack), not a chemistry-aware state-of-charge measurement. NiMH voltage is relatively flat over much of its discharge curve. Battery warning starts below 4.6 V; below 4.4 V the LED brightness is clamped to 12/255. Wi-Fi remains active so diagnostics stay available.
 
+For divider calibration, measure the pack at GPIO 35's corresponding battery terminals with a multimeter while the mask is powered under a representative load. Enter that measured pack voltage in the phone dashboard and select **Calibrate divider**. The correction factor is stored in NVS and clamped to avoid extreme readings. Recalibrate if the divider resistors or wiring change. This corrects ADC/divider scale only; it does not turn the displayed percentage into a precise NiMH fuel gauge.
+
 ## LED power and grounding
 
 The complete chain is 136 WS2812B pixels: left matrix indices 0-63, right matrix 64-127, mouth 128-135. The eye mapping assumes row-major wiring. Join ESP32, sensors, regulator, and LED supply grounds.

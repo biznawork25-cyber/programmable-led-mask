@@ -32,14 +32,15 @@ A four-cell NiMH holder is nominally 4.8 V and may sag under LED load; it is not
 - Hold the mode button for eight seconds to restore settings to defaults. Temporary tilt glitches are only an output overlay; they do not alter the selected mode.
 - Sound amplitude is sampled from KY-037 AO on GPIO 34 and drives the mouth bar. Adjust `MIC_NOISE_GATE` and `MIC_FULL_SCALE` in the sketch for the microphone and environment. The default analog mode does not read DO, so GPIO 27 can remain disconnected. To use digital-trigger fallback instead, set `USE_ANALOG_SOUND` to `false` and wire DO to GPIO 27. Never apply more than 3.3 V to ESP32 GPIO 34; power the sensor from 3.3 V or use a suitable divider if its AO can exceed that.
 - The analog microphone path tracks a slow baseline and a fast-attack/slow-release envelope. A rail-stuck AO is reported and falls back to DO, then a soft breathing mouth if no sound is detected.
-- Battery voltage uses GPIO 35 with a 100 kOhm/100 kOhm divider. The percentage is a rough estimate, not a calibrated NiMH fuel gauge. Below 4.6 V the mouth flashes orange; below 4.4 V brightness is clamped while Wi-Fi remains available.
+- Battery voltage uses GPIO 35 with a 100 kOhm/100 kOhm divider. Enter a multimeter reading in the dashboard to calibrate the divider scale. The displayed percentage is still only a rough NiMH estimate, not a chemistry-aware fuel gauge. Below 4.6 V the mouth flashes orange; below 4.4 V brightness is clamped while Wi-Fi remains available.
 - The MPU-6500 is read directly over I2C. Roll is derived from accelerometer gravity, with a 35 degree trigger and 20 degree release threshold. Gyroscope readings are not required for static tilt detection. Sensor mounting orientation may require changing the roll calculation.
 - Tap **Calibrate upright** after donning the mask to store the current roll as neutral. The web controls also tune brightness cap, tilt trigger/hysteresis, microphone gate/scale, blink interval, and current mode color. Five save/load preset slots are available.
-- The pixel editor saves a 128-pixel RGB face (two 8x8 eyes) to NVS; it overlays the animated eyes while leaving the mouth reactive. Choose **Use animated eyes** to return to the expression renderer.
+- The pixel editor saves a 128-pixel RGB face (two 8x8 eyes) to NVS; it overlays the animated eyes while leaving the mouth reactive. A `.txt`/`.hex` upload can also provide exactly 128 six-digit RGB values (commas and whitespace allowed). Choose **Use animated eyes** to return to the expression renderer.
 - The mask always starts its own Wi-Fi AP, so controls remain available even when STA credentials fail. Up to three optional networks can be configured for mDNS and ArduinoOTA. A captive DNS redirect points phone browsers to the control page; it does not provide internet access.
-- Live diagnostics use WebSocket at about 5 Hz and show battery, sound, roll, FPS, firmware version, uptime, and Wi-Fi state. `http://halloweenmask.local` is advertised with mDNS. The embedded HTTP server is cooperatively polled from `loop()`; OTA uploads can briefly reduce animation responsiveness.
+- Live diagnostics use WebSocket at about 5 Hz and show battery, sound, roll, FPS, firmware version, uptime, and Wi-Fi state. HTTP routes use ESPAsyncWebServer so file transfers do not require synchronous `handleClient()` polling. `http://halloweenmask.local` is advertised with mDNS.
 - PlatformIO OTA and authenticated browser firmware upload are available. The HTTP upload login is `admin`; set a unique OTA password in local secrets before using it. Hold the button eight seconds for a factory reset.
-- Optional MQTT publishes JSON status to `programmable-led-mask/status` and accepts `mode:<0-5>` or `brightness:<1-70>` on `programmable-led-mask/command`. Set `MQTT_HOST` and credentials in local `secrets.h`; MQTT is disabled when the host is empty and needs a broker reachable over the configured STA network.
+- Optional MQTT publishes JSON status to `programmable-led-mask/status` and accepts `mode:<0-5>` or `brightness:<1-70>` on `programmable-led-mask/command`. Home Assistant MQTT discovery creates battery, sound, roll, FPS, firmware, expression, and brightness entities. Set `MQTT_HOST` and credentials in local `secrets.h`; discovery is disabled with MQTT when the host is empty. The broker must be reachable over a configured STA network.
+- Battery divider calibration uses a multimeter reading entered in the dashboard and stores a bounded scale correction in NVS. It calibrates the measurement, not NiMH state-of-charge chemistry.
 - A task watchdog reboots the MCU if the main loop stops making progress. The hardware brownout detector remains enabled; correct supply sag instead of disabling it.
 - GPIO 2 status LED: solid with a STA connection, slow blink in AP-only mode, fast blink when IMU or mic diagnostics report a fault. Board LED polarity/availability varies.
 
@@ -47,7 +48,7 @@ A four-cell NiMH holder is nominally 4.8 V and may sag under LED load; it is not
 
 1. Copy `firmware/programmable_led_mask/secrets.h.example` to `firmware/programmable_led_mask/secrets.h` and set unique AP/OTA passwords. `secrets.h` is ignored by Git.
 2. Open the `firmware/programmable_led_mask` folder as the sketch; its `.ino` file and folder already have matching names.
-3. Install **FastLED**, **WebSockets**, and **PubSubClient** through Library Manager. (PlatformIO installs them automatically.)
+3. Install **FastLED**, **ESPAsyncWebServer**, **AsyncTCP**, **WebSockets**, and **PubSubClient** through Library Manager. (PlatformIO installs them automatically.)
 4. Install the Espressif ESP32 board package and select an ESP32 Dev Module board and the correct serial port.
 5. Open `firmware/programmable_led_mask/programmable_led_mask.ino`, select an OTA-capable 4 MB partition scheme matching `partitions.csv`, then compile and upload. The Arduino IDE's default partition scheme may not have room for OTA.
 6. Open Serial Monitor at 115200 baud. Join the AP name in `secrets.h` and visit `http://192.168.4.1` or `http://halloweenmask.local`.
@@ -68,8 +69,8 @@ PlatformIO uses `platformio_src/main.cpp` as its entry point; the Arduino IDE op
 
 ## GitHub releases
 
-The workflow at `.github/workflows/ci.yml` builds on pushes and pull requests. `.github/workflows/release.yml` builds and attaches firmware to a GitHub Release when a version tag such as `v1.1.1` is pushed.
+The workflow at `.github/workflows/ci.yml` builds on pushes and pull requests. `.github/workflows/release.yml` builds and attaches firmware to a GitHub Release when a version tag such as `v1.2.0` is pushed.
 
 ## Hardware-dependent and future integrations
 
-An external antenna requires a specific ESP32 module with an antenna connector and RF-path selection; many DevKit boards do not support it. MQTT/Home Assistant needs a reachable broker and credentials. Deep sleep is available from the UI and wakes on GPIO 14; verify the exact board's RTC pin/wake behavior before sealing the mask. Verify all safety thresholds and sensor calibrations on the assembled hardware.
+An external antenna requires a specific ESP32 module with an antenna connector and RF-path selection; many DevKit boards do not support it. MQTT/Home Assistant needs a reachable broker and credentials. Deep sleep is available from the UI and wakes on GPIO 14; verify the exact board's RTC pin/wake behavior before sealing the mask. Battery percentage remains an estimate even after divider calibration. Verify all safety thresholds and sensor calibrations on the assembled hardware.
