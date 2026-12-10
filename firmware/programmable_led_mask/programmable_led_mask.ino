@@ -1,10 +1,51 @@
 #include <Arduino.h>
+#include <ArduinoOTA.h>
+#include <DNSServer.h>
 #include <FastLED.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
+#include <PubSubClient.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <WiFiMulti.h>
+#include <WebSocketsServer.h>
 #include <Wire.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
 #include <math.h>
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+#ifndef MASK_AP_SSID
+#define MASK_AP_SSID "HalloweenMask"
+#endif
+#ifndef MASK_AP_PASSWORD
+#define MASK_AP_PASSWORD "change-this-password"
+#endif
+#ifndef MASK_OTA_PASSWORD
+#define MASK_OTA_PASSWORD "change-this-ota-password"
+#endif
+#ifndef WIFI_STA_SSID_1
+#define WIFI_STA_SSID_1 ""
+#define WIFI_STA_PASSWORD_1 ""
+#endif
+#ifndef WIFI_STA_SSID_2
+#define WIFI_STA_SSID_2 ""
+#define WIFI_STA_PASSWORD_2 ""
+#endif
+#ifndef WIFI_STA_SSID_3
+#define WIFI_STA_SSID_3 ""
+#define WIFI_STA_PASSWORD_3 ""
+#endif
+#ifndef MQTT_HOST
+#define MQTT_HOST ""
+#define MQTT_PORT 1883
+#define MQTT_USER ""
+#define MQTT_PASSWORD ""
+#endif
 
 // Hardware configuration
 constexpr uint8_t LED_PIN = 13;
@@ -12,9 +53,11 @@ constexpr uint16_t LED_COUNT = 136;
 constexpr uint8_t BUTTON_PIN = 14;
 constexpr uint8_t SOUND_PIN = 27;
 constexpr uint8_t SOUND_ANALOG_PIN = 34;
+constexpr uint8_t BATTERY_SENSE_PIN = 35;
+constexpr uint8_t STATUS_LED_PIN = 2;
 constexpr uint8_t I2C_SDA_PIN = 21;
 constexpr uint8_t I2C_SCL_PIN = 22;
-constexpr uint8_t MAX_BRIGHTNESS = 70;
+constexpr uint8_t HARD_BRIGHTNESS_LIMIT = 70;
 constexpr uint8_t DEFAULT_BRIGHTNESS = 45;
 constexpr uint8_t MODE_COUNT = 6;
 constexpr uint8_t EYE_SIZE = 8;
@@ -22,30 +65,46 @@ constexpr uint8_t LEFT_EYE_START = 0;
 constexpr uint8_t RIGHT_EYE_START = 64;
 constexpr uint8_t MOUTH_START = 128;
 
-// Change these before sharing the mask. WPA2 passwords must be at least 8 characters.
-const char *WIFI_SSID = "LED-Mask-Control";
-const char *WIFI_PASSWORD = "change-this-password";
-
 // Many KY-037 boards pull DO low when sound crosses the threshold. Change to HIGH
 // if your module's comparator output is active-high.
 constexpr uint8_t SOUND_ACTIVE_LEVEL = LOW;
 constexpr bool USE_ANALOG_SOUND = true;
-constexpr float MIC_NOISE_GATE = 28.0f;
-constexpr float MIC_FULL_SCALE = 320.0f;
+constexpr float DEFAULT_MIC_NOISE_GATE = 28.0f;
+constexpr float DEFAULT_MIC_FULL_SCALE = 320.0f;
+constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
+constexpr float BATTERY_LOW_WARNING_V = 4.6f;
+constexpr float BATTERY_CRITICAL_V = 4.4f;
+constexpr char FIRMWARE_VERSION_TEXT[] = "1.1.0";
 
 CRGB leds[LED_COUNT];
 WebServer server(80);
+WebSocketsServer webSocket(81);
+DNSServer dnsServer;
+WiFiMulti wifiMulti;
+WiFiClient mqttTransport;
+PubSubClient mqttClient(mqttTransport);
 Preferences preferences;
 
 uint8_t currentMode = 0;
 uint8_t currentBrightness = DEFAULT_BRIGHTNESS;
+uint8_t brightnessCap = HARD_BRIGHTNESS_LIMIT;
 uint8_t soundLevel = 0;
 bool imuReady = false;
 bool tiltOverride = false;
 bool preferencesReady = false;
 bool micBaselineReady = false;
+bool micFault = false;
+bool batteryReady = false;
 uint8_t imuAddress = 0x68;
 float rollDegrees = 0.0f;
+float rawRollDegrees = 0.0f;
+float rollZero = 0.0f;
+float tiltEnterDegrees = 35.0f;
+float tiltExitDegrees = 20.0f;
+float micNoiseGate = DEFAULT_MIC_NOISE_GATE;
+float micFullScale = DEFAULT_MIC_FULL_SCALE;
+float batteryVoltage = 0.0f;
+float batteryPercent = 0.0f;
 float micBaseline = 0.0f;
 float micEnvelope = 0.0f;
 
@@ -58,15 +117,42 @@ uint32_t soundUntil = 0;
 uint32_t lastFrameAt = 0;
 uint32_t lastImuReadAt = 0;
 uint32_t lastMicSampleAt = 0;
+uint32_t micRailSince = 0;
+uint32_t lastBatteryReadAt = 0;
+uint32_t buttonDownAt = 0;
+uint32_t lastStatusBroadcastAt = 0;
+uint32_t lastMqttAttemptAt = 0;
+uint32_t lastMqttPublishAt = 0;
+uint32_t lastWifiCheckAt = 0;
+uint32_t lastStatusLedAt = 0;
+uint32_t lastFrameCountAt = 0;
+uint32_t frameCount = 0;
+uint32_t framesPerSecond = 0;
+uint32_t bootAt = 0;
+uint32_t blinkIntervalMs = 3600;
+bool otaReady = false;
+bool updateAuthorized = false;
+uint32_t restartAt = 0;
+uint32_t sleepAt = 0;
+uint8_t statusLedState = LOW;
 bool blinkActive = false;
+bool factoryResetHandled = false;
+uint32_t savedModeColors[MODE_COUNT] = {0x5AFF96, 0xFF1812, 0x23E6BE, 0xD22DFF, 0xFF7D12, 0xD22DFF};
+bool savedModeColorEnabled[MODE_COUNT] = {};
+uint32_t customEyePixels[128] = {};
+bool customEyePixelsEnabled = false;
+volatile int pendingMqttMode = -1;
+volatile int pendingMqttBrightness = -1;
 
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 35;
 constexpr uint32_t FRAME_INTERVAL_MS = 30;
 constexpr uint32_t IMU_INTERVAL_MS = 20;
 constexpr uint32_t MIC_SAMPLE_INTERVAL_MS = 2;
+constexpr uint32_t BATTERY_SAMPLE_INTERVAL_MS = 500;
+constexpr uint32_t FACTORY_RESET_HOLD_MS = 8000;
 constexpr uint32_t SOUND_HOLD_MS = 140;
-constexpr float TILT_ENTER_DEGREES = 35.0f;
-constexpr float TILT_EXIT_DEGREES = 20.0f;
+constexpr float BATTERY_EMPTY_V = 4.4f;
+constexpr float BATTERY_FULL_V = 5.6f;
 
 const char CONTROL_PAGE[] PROGMEM = R"HTML(
 <!doctype html>
@@ -81,7 +167,9 @@ const char CONTROL_PAGE[] PROGMEM = R"HTML(
 main{max-width:560px;margin:0 auto}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #43504b;padding:12px 0 20px}h1{font-size:24px;margin:0;letter-spacing:0}#status{font-size:12px;color:var(--muted)}
 section{padding:24px 0;border-bottom:1px solid #43504b}h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin:0 0 14px}
 .modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}.mode{min-height:54px;border:1px solid #43504b;background:var(--panel);color:var(--ink);font:inherit;text-align:left;padding:12px;border-radius:5px}.mode[aria-pressed=true]{border-color:var(--lime);color:var(--lime);box-shadow:inset 3px 0 var(--lime)}
-label{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}input{width:100%;accent-color:var(--lime)}.hint{color:var(--muted);font-size:13px;margin:12px 0 0}#tilt{color:var(--lime)}
+label{display:flex;justify-content:space-between;align-items:center;margin:14px 0 8px}input[type=range]{width:100%;accent-color:var(--lime)}input[type=file]{width:100%;margin:12px 0}.hint{color:var(--muted);font-size:13px;margin:12px 0 0}#tilt{color:var(--lime)}
+.action{min-height:42px;border:1px solid #65746d;background:#24302c;color:var(--ink);padding:8px 12px;border-radius:4px;font:inherit;margin:6px 6px 0 0}.action.primary{border-color:var(--lime);color:var(--lime)}.readings{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}.reading{background:var(--panel);padding:10px;border-left:2px solid #718477}.small{color:var(--muted);font-size:12px}
+.eye-grids{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.eye-grid{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;margin-top:8px}.pixel{aspect-ratio:1;min-width:0;padding:0;border:1px solid #53615b;background:#000}.eye-title{font-size:12px;color:var(--muted)}
 @media(max-width:380px){body{padding:16px}.mode{font-size:14px}}
 </style>
 </head>
@@ -92,9 +180,24 @@ label{display:flex;justify-content:space-between;align-items:center;margin-botto
 <button class="mode" data-mode="2">03 &nbsp; Scanner</button><button class="mode" data-mode="3">04 &nbsp; Neon pulse</button>
 <button class="mode" data-mode="4">05 &nbsp; Spooky</button><button class="mode" data-mode="5">06 &nbsp; Spectrum</button>
 </div></section>
+<section><h2>Pixel face</h2><label for="faceColor">Brush color <input id="faceColor" type="color" value="#ffffff"></label><div class="eye-grids"><div><div class="eye-title">Left eye</div><div class="eye-grid" id="leftEyeGrid"></div></div><div><div class="eye-title">Right eye</div><div class="eye-grid" id="rightEyeGrid"></div></div></div><button class="action primary" id="saveFace">Save face</button><button class="action" id="clearFace">Clear face</button><button class="action" id="animatedEyes">Use animated eyes</button><p class="hint">Pixel art replaces eye animation; sound-reactive mouth remains active.</p></section>
 <section><h2>Brightness</h2><label for="brightness">LED output <span id="brightnessValue">45 / 70</span></label>
 <input id="brightness" type="range" min="1" max="70" value="45"></section>
-<section><h2>Live state</h2><div>Mode: <span id="modeName">Friendly</span></div><div style="margin-top:10px">Sound level: <span id="soundLevel">0%</span></div><div style="margin-top:10px">Head tilt: <span id="tilt">--</span></div>
+<section><h2>Tuning</h2>
+<label for="cap">Brightness ceiling <span id="capValue">70</span></label><input id="cap" type="range" min="1" max="70" value="70">
+<label for="tiltThreshold">Tilt trigger <span id="tiltValue">35°</span></label><input id="tiltThreshold" type="range" min="10" max="80" value="35">
+<label for="hysteresis">Tilt hysteresis <span id="hysteresisValue">15°</span></label><input id="hysteresis" type="range" min="5" max="40" value="15">
+<label for="micGate">Mic noise gate <span id="micGateValue">28</span></label><input id="micGate" type="range" min="0" max="1500" value="28">
+<label for="micScale">Mic full scale <span id="micScaleValue">320</span></label><input id="micScale" type="range" min="50" max="4095" value="320">
+<label for="blink">Friendly blink interval <span id="blinkValue">3.6 s</span></label><input id="blink" type="range" min="1000" max="15000" step="500" value="3600">
+<label for="color">Current mode color</label><input id="color" type="color" value="#5aff96">
+<button class="action" id="calibrate">Calibrate upright</button></section>
+<section><h2>Presets</h2><div class="readings" id="presets"></div></section>
+<section><h2>Live state</h2><div class="readings"><div class="reading">Battery <strong id="battery">--</strong></div><div class="reading">Audio <strong id="soundLevel">0%</strong></div><div class="reading">Tilt <strong id="tilt">--</strong></div><div class="reading">FPS <strong id="fps">--</strong></div></div>
+<p class="hint">Mode <span id="modeName">Friendly</span> · <span id="connection">AP fallback</span> · <span id="version">v--</span> · uptime <span id="uptime">--</span></p>
+<button class="action" id="reboot">Reboot</button><button class="action" id="sleep">Deep sleep</button></section>
+<section><h2>Firmware update</h2><form action="/update" method="post" enctype="multipart/form-data"><input type="file" name="firmware" accept=".bin" required><button class="action primary" type="submit">Upload firmware</button></form><p class="hint">Requires admin authentication. PlatformIO OTA is also available on the configured Wi-Fi network.</p></section>
+<section><h2>Sensor details</h2><div>Head roll: <span id="rawTilt">--</span></div><div style="margin-top:10px">Battery state: <span id="batteryState">--</span></div>
 <p class="hint">The mask creates its own Wi-Fi network; internet access is not required.</p></section>
 </main>
 <script>
@@ -102,9 +205,20 @@ const names=['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum'];
 const status=document.querySelector('#status'),modeName=document.querySelector('#modeName'),tilt=document.querySelector('#tilt'),soundLevel=document.querySelector('#soundLevel');
 async function send(path){try{const r=await fetch(path);if(!r.ok)throw Error();status.textContent='Connected'}catch(e){status.textContent='Reconnecting…'}}
 document.querySelectorAll('.mode').forEach(b=>b.addEventListener('click',()=>send('/mode?value='+b.dataset.mode)));
+const facePixels=Array(128).fill('000000');for(let pixelIndex=0;pixelIndex<128;pixelIndex++){const eyeGrid=pixelIndex<64?'leftEyeGrid':'rightEyeGrid',eyePixel=pixelIndex%64,pixelButton=document.createElement('button');pixelButton.type='button';pixelButton.className='pixel';pixelButton.setAttribute('aria-label',`${eyeGrid==='leftEyeGrid'?'Left':'Right'} pixel ${eyePixel+1}`);pixelButton.addEventListener('click',()=>{facePixels[pixelIndex]=document.querySelector('#faceColor').value.slice(1);pixelButton.style.background='#'+facePixels[pixelIndex]});document.querySelector('#'+eyeGrid).append(pixelButton)}
+fetch('/face').then(async response=>{const face=await response.json();if(face.enabled){for(let pixelIndex=0;pixelIndex<128;pixelIndex++){facePixels[pixelIndex]=face.pixels.slice(pixelIndex*6,pixelIndex*6+6);document.querySelectorAll('.pixel')[pixelIndex].style.background='#'+facePixels[pixelIndex]}}}).catch(()=>{});
+document.querySelector('#saveFace').addEventListener('click',()=>fetch('/face',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({pixels:facePixels.join('')})}));document.querySelector('#clearFace').addEventListener('click',()=>{facePixels.fill('000000');document.querySelectorAll('.pixel').forEach(p=>p.style.background='#000');document.querySelector('#saveFace').click()});document.querySelector('#animatedEyes').addEventListener('click',()=>fetch('/face?reset=1',{method:'POST'}));
 const slider=document.querySelector('#brightness');slider.addEventListener('input',()=>{document.querySelector('#brightnessValue').textContent=slider.value+' / 70'});slider.addEventListener('change',()=>send('/brightness?value='+slider.value));
-async function refresh(){try{const s=await(await fetch('/status')).json();document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';soundLevel.textContent=Math.round(s.sound*100/255)+'%';tilt.textContent=s.imu?`${s.roll.toFixed(1)}°${s.glitch?' · glitch':''}`:'IMU not detected';if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / 70'}status.textContent='Connected'}catch(e){status.textContent='Reconnecting…'}}
-setInterval(refresh,1000);refresh();
+const controls=['cap','tiltThreshold','hysteresis','micGate','micScale','blink'];
+function showValue(id,value){document.querySelector('#'+id+'Value').textContent=value}
+function setControl(id,value,label){const el=document.querySelector('#'+id);if(document.activeElement!==el)el.value=value;showValue(id,label)}
+async function saveTuning(){const q=new URLSearchParams({cap:document.querySelector('#cap').value,tilt:document.querySelector('#tiltThreshold').value,hysteresis:document.querySelector('#hysteresis').value,micGate:document.querySelector('#micGate').value,micScale:document.querySelector('#micScale').value,blink:document.querySelector('#blink').value,color:document.querySelector('#color').value.slice(1)});await fetch('/settings',{method:'POST',body:q})}
+controls.forEach(id=>{const el=document.querySelector('#'+id);el.addEventListener('input',()=>{const v=el.value;showValue(id,id==='blink'?(Number(v)/1000).toFixed(1)+' s':id==='tiltThreshold'||id==='hysteresis'?v+'°':v)});el.addEventListener('change',saveTuning)});
+document.querySelector('#color').addEventListener('change',saveTuning);document.querySelector('#calibrate').addEventListener('click',()=>fetch('/calibrate',{method:'POST'}));document.querySelector('#reboot').addEventListener('click',()=>fetch('/reboot',{method:'POST'}));document.querySelector('#sleep').addEventListener('click',()=>fetch('/sleep',{method:'POST'}));
+document.querySelector('#presets').innerHTML=Array.from({length:5},(_,i)=>`<div class="reading">Preset ${i+1}<br><button class="action" data-slot="${i+1}" data-preset="save">Save</button><button class="action" data-slot="${i+1}" data-preset="load">Load</button></div>`).join('');document.querySelectorAll('[data-preset]').forEach(b=>b.addEventListener('click',()=>fetch(`/preset?slot=${b.dataset.slot}&action=${b.dataset.preset}`)));
+function update(s){document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';soundLevel.textContent=Math.round(s.sound*100/255)+'%'+(s.soundFault?' · mic fault':'');tilt.textContent=s.imu?(s.glitch?'GLITCH':'upright'):'IMU unavailable';document.querySelector('#rawTilt').textContent=s.imu?s.roll.toFixed(1)+'°':'--';document.querySelector('#battery').textContent=s.batteryReady?s.battery.toFixed(2)+' V':'not detected';document.querySelector('#batteryState').textContent=s.batteryReady?Math.round(s.batteryPercent)+'%'+(s.battery<4.6?' · low':''):'check divider';document.querySelector('#fps').textContent=s.fps;document.querySelector('#version').textContent='v'+s.version;document.querySelector('#uptime').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime%3600/60)+'m';document.querySelector('#connection').textContent=s.sta?'Wi-Fi + AP':'AP fallback';slider.max=s.cap;if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / '+s.cap}setControl('cap',s.cap,s.cap);setControl('tiltThreshold',s.tiltEnter,s.tiltEnter+'°');setControl('hysteresis',s.tiltEnter-s.tiltExit,(s.tiltEnter-s.tiltExit)+'°');setControl('micGate',s.micGate,s.micGate);setControl('micScale',s.micScale,s.micScale);setControl('blink',s.blink,(s.blink/1000).toFixed(1)+' s');if(document.activeElement!==document.querySelector('#color'))document.querySelector('#color').value=s.color}
+let socket;function connectSocket(){socket=new WebSocket('ws://'+location.hostname+':81/');socket.onopen=()=>status.textContent='Live';socket.onmessage=event=>{try{update(JSON.parse(event.data))}catch(error){status.textContent='Invalid status'}};socket.onclose=()=>{status.textContent='Polling';setTimeout(connectSocket,2500)}}
+connectSocket();setInterval(async()=>{if(!socket||socket.readyState!==WebSocket.OPEN){try{update(await(await fetch('/status')).json())}catch(e){status.textContent='Reconnecting…'}}},2000);
 </script></body></html>
 )HTML";
 
@@ -114,12 +228,16 @@ uint16_t eyeLedIndex(uint16_t eyeStart, uint8_t x, uint8_t y) {
 }
 
 CRGB modeColor() {
+  if (savedModeColorEnabled[currentMode]) {
+    const uint32_t rgb = savedModeColors[currentMode];
+    return CRGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+  }
   switch (currentMode) {
     case 1: return CRGB(255, 24, 18);
     case 2: return CRGB(35, 230, 190);
     case 3: return CRGB(210, 45, 255);
     case 4: return CRGB(255, 125, 18);
-    case 5: return CHSV(static_cast<uint8_t>(millis() / 16), 255, 255);
+    case 5: return CHSV(static_cast<uint8_t>(millis() / 16 + soundLevel), 255, 255);
     default: return CRGB(90, 255, 150);
   }
 }
@@ -130,14 +248,37 @@ void loadSettings() {
 
   currentMode = preferences.getUChar("mode", 0);
   if (currentMode >= MODE_COUNT) currentMode = 0;
+    brightnessCap = static_cast<uint8_t>(constrain(
+      preferences.getUChar("cap", HARD_BRIGHTNESS_LIMIT), 1, HARD_BRIGHTNESS_LIMIT));
   currentBrightness = static_cast<uint8_t>(constrain(
-      preferences.getUChar("brightness", DEFAULT_BRIGHTNESS), 1, MAX_BRIGHTNESS));
+      preferences.getUChar("brightness", DEFAULT_BRIGHTNESS), 1, brightnessCap));
+    tiltEnterDegrees = constrain(preferences.getFloat("tiltEnter", 35.0f), 10.0f, 80.0f);
+    tiltExitDegrees = constrain(preferences.getFloat("tiltExit", 20.0f), 5.0f, tiltEnterDegrees - 1.0f);
+    micNoiseGate = constrain(preferences.getFloat("micGate", DEFAULT_MIC_NOISE_GATE), 0.0f, 1500.0f);
+    micFullScale = constrain(preferences.getFloat("micScale", DEFAULT_MIC_FULL_SCALE), micNoiseGate + 1.0f, 4095.0f);
+    rollZero = preferences.getFloat("rollZero", 0.0f);
+    blinkIntervalMs = constrain(preferences.getUInt("blink", 3600), 1000UL, 15000UL);
+    preferences.getBytes("colors", savedModeColors, sizeof(savedModeColors));
+    preferences.getBytes("colorOn", savedModeColorEnabled, sizeof(savedModeColorEnabled));
+    preferences.getBytes("facePx", customEyePixels, sizeof(customEyePixels));
+    customEyePixelsEnabled = preferences.getBool("faceOn", false);
 }
 
 void saveSettings() {
   if (!preferencesReady) return;
   preferences.putUChar("mode", currentMode);
   preferences.putUChar("brightness", currentBrightness);
+  preferences.putUChar("cap", brightnessCap);
+  preferences.putFloat("tiltEnter", tiltEnterDegrees);
+  preferences.putFloat("tiltExit", tiltExitDegrees);
+  preferences.putFloat("micGate", micNoiseGate);
+  preferences.putFloat("micScale", micFullScale);
+  preferences.putFloat("rollZero", rollZero);
+  preferences.putUInt("blink", blinkIntervalMs);
+  preferences.putBytes("colors", savedModeColors, sizeof(savedModeColors));
+  preferences.putBytes("colorOn", savedModeColorEnabled, sizeof(savedModeColorEnabled));
+  preferences.putBytes("facePx", customEyePixels, sizeof(customEyePixels));
+  preferences.putBool("faceOn", customEyePixelsEnabled);
 }
 
 void handleRoot() {
@@ -161,7 +302,7 @@ void handleMode() {
 void handleBrightness() {
   if (server.hasArg("value")) {
     const int requested = server.arg("value").toInt();
-    const uint8_t newBrightness = static_cast<uint8_t>(constrain(requested, 1, MAX_BRIGHTNESS));
+    const uint8_t newBrightness = static_cast<uint8_t>(constrain(requested, 1, brightnessCap));
     if (newBrightness != currentBrightness) {
       currentBrightness = newBrightness;
       FastLED.setBrightness(currentBrightness);
@@ -171,30 +312,306 @@ void handleBrightness() {
   server.send(200, "text/plain", "OK");
 }
 
-void handleStatus() {
+String statusJson() {
+  const CRGB currentColor = modeColor();
+  char colorText[7];
+  snprintf(colorText, sizeof(colorText), "%02x%02x%02x", currentColor.r, currentColor.g, currentColor.b);
   String json = "{\"mode\":" + String(currentMode) +
                 ",\"brightness\":" + String(currentBrightness) +
+                ",\"cap\":" + String(brightnessCap) +
                 ",\"sound\":" + String(soundLevel) +
+                ",\"color\":\"#" + String(colorText) + "\"" +
+                ",\"soundFault\":" + String(micFault ? "true" : "false") +
                 ",\"imu\":" + String(imuReady ? "true" : "false") +
                 ",\"roll\":" + String(rollDegrees, 1) +
-                ",\"glitch\":" + String(tiltOverride ? "true" : "false") + "}";
-  server.send(200, "application/json", json);
+                ",\"glitch\":" + String(tiltOverride ? "true" : "false") +
+                ",\"batteryReady\":" + String(batteryReady ? "true" : "false") +
+                ",\"battery\":" + String(batteryVoltage, 2) +
+                ",\"batteryPercent\":" + String(batteryPercent, 0) +
+                ",\"tiltEnter\":" + String(tiltEnterDegrees, 1) +
+                ",\"tiltExit\":" + String(tiltExitDegrees, 1) +
+                ",\"micGate\":" + String(micNoiseGate, 0) +
+                ",\"micScale\":" + String(micFullScale, 0) +
+                ",\"blink\":" + String(blinkIntervalMs) +
+                ",\"sta\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") +
+                ",\"mqtt\":" + String(mqttClient.connected() ? "true" : "false") +
+                ",\"fps\":" + String(framesPerSecond) +
+                ",\"uptime\":" + String((millis() - bootAt) / 1000) +
+                ",\"version\":\"" + FIRMWARE_VERSION_TEXT + "\"}";
+  return json;
+}
+
+void handleStatus() {
+  server.send(200, "application/json", statusJson());
+}
+
+void handleSettings() {
+  if (server.hasArg("cap")) {
+    brightnessCap = static_cast<uint8_t>(constrain(server.arg("cap").toInt(), 1, HARD_BRIGHTNESS_LIMIT));
+    currentBrightness = min(currentBrightness, brightnessCap);
+    FastLED.setBrightness(currentBrightness);
+  }
+  if (server.hasArg("tilt")) tiltEnterDegrees = constrain(server.arg("tilt").toFloat(), 10.0f, 80.0f);
+  if (server.hasArg("hysteresis")) {
+    const float hysteresis = constrain(server.arg("hysteresis").toFloat(), 5.0f, 40.0f);
+    tiltExitDegrees = max(5.0f, tiltEnterDegrees - hysteresis);
+  }
+  if (server.hasArg("micGate")) micNoiseGate = constrain(server.arg("micGate").toFloat(), 0.0f, 1500.0f);
+  if (server.hasArg("micScale")) {
+    micFullScale = constrain(server.arg("micScale").toFloat(), micNoiseGate + 1.0f, 4095.0f);
+  }
+  if (server.hasArg("blink")) blinkIntervalMs = constrain(server.arg("blink").toInt(), 1000, 15000);
+  if (server.hasArg("color")) {
+    unsigned int red = 0, green = 0, blue = 0;
+    if (sscanf(server.arg("color").c_str(), "%02x%02x%02x", &red, &green, &blue) == 3) {
+      savedModeColors[currentMode] = (red << 16) | (green << 8) | blue;
+      savedModeColorEnabled[currentMode] = true;
+    }
+  }
+  saveSettings();
+  server.send(200, "text/plain", "OK");
+}
+
+void handleCalibrate() {
+  if (!imuReady) {
+    server.send(503, "text/plain", "MPU-6500 unavailable");
+    return;
+  }
+  rollZero = rawRollDegrees;
+  rollDegrees = 0.0f;
+  tiltOverride = false;
+  saveSettings();
+  server.send(200, "text/plain", "Upright position saved");
+}
+
+void handlePreset() {
+  if (!server.hasArg("slot") || !server.hasArg("action")) {
+    server.send(400, "text/plain", "Missing preset slot or action");
+    return;
+  }
+  const uint8_t slot = static_cast<uint8_t>(constrain(server.arg("slot").toInt(), 1, 5));
+  const String prefix = "p" + String(slot);
+  if (server.arg("action") == "save") {
+    preferences.putUChar((prefix + "mode").c_str(), currentMode);
+    preferences.putUChar((prefix + "bright").c_str(), currentBrightness);
+    preferences.putUChar((prefix + "cap").c_str(), brightnessCap);
+    preferences.putUInt((prefix + "color").c_str(), savedModeColors[currentMode]);
+    preferences.putBool((prefix + "colorOn").c_str(), savedModeColorEnabled[currentMode]);
+    preferences.putBool((prefix + "valid").c_str(), true);
+    server.send(200, "text/plain", "Preset saved");
+    return;
+  }
+  if (!preferences.getBool((prefix + "valid").c_str(), false)) {
+    server.send(404, "text/plain", "Preset is empty");
+    return;
+  }
+  currentMode = preferences.getUChar((prefix + "mode").c_str(), 0) % MODE_COUNT;
+  brightnessCap = static_cast<uint8_t>(constrain(preferences.getUChar((prefix + "cap").c_str(), HARD_BRIGHTNESS_LIMIT), 1, HARD_BRIGHTNESS_LIMIT));
+  currentBrightness = static_cast<uint8_t>(constrain(preferences.getUChar((prefix + "bright").c_str(), DEFAULT_BRIGHTNESS), 1, brightnessCap));
+  savedModeColors[currentMode] = preferences.getUInt((prefix + "color").c_str(), savedModeColors[currentMode]);
+  savedModeColorEnabled[currentMode] = preferences.getBool((prefix + "colorOn").c_str(), false);
+  FastLED.setBrightness(currentBrightness);
+  saveSettings();
+  server.send(200, "text/plain", "Preset loaded");
+}
+
+int hexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+void handleFace() {
+  if (server.hasArg("reset")) {
+    customEyePixelsEnabled = false;
+    saveSettings();
+    server.send(200, "text/plain", "Animated eyes enabled");
+    return;
+  }
+  const String pixels = server.arg("pixels");
+  if (pixels.length() != 128 * 6) {
+    server.send(400, "text/plain", "Send exactly 128 six-digit RGB colors");
+    return;
+  }
+  for (uint16_t pixel = 0; pixel < 128; ++pixel) {
+    uint32_t rgb = 0;
+    for (uint8_t digit = 0; digit < 6; ++digit) {
+      const int value = hexDigit(pixels[pixel * 6 + digit]);
+      if (value < 0) {
+        server.send(400, "text/plain", "Invalid RGB hex data");
+        return;
+      }
+      rgb = (rgb << 4) | static_cast<uint32_t>(value);
+    }
+    customEyePixels[pixel] = rgb;
+  }
+  customEyePixelsEnabled = true;
+  saveSettings();
+  server.send(200, "text/plain", "Pixel face saved");
+}
+
+void handleFaceRead() {
+  String response;
+  response.reserve(800);
+  response = String("{\"enabled\":") + (customEyePixelsEnabled ? "true" : "false") + ",\"pixels\":\"";
+  char colorText[7];
+  for (uint16_t pixel = 0; pixel < 128; ++pixel) {
+    const uint32_t rgb = customEyePixels[pixel];
+    snprintf(colorText, sizeof(colorText), "%02x%02x%02x",
+         static_cast<unsigned int>((rgb >> 16) & 0xFF),
+         static_cast<unsigned int>((rgb >> 8) & 0xFF),
+         static_cast<unsigned int>(rgb & 0xFF));
+    response += colorText;
+  }
+  response += "\"}";
+  server.send(200, "application/json", response);
+}
+
+void handleSleep() {
+  server.send(200, "text/plain", "Going to sleep; press the mode button to wake");
+  sleepAt = millis() + 300;
+}
+
+void handleReboot() {
+  server.send(200, "text/plain", "Rebooting");
+  restartAt = millis() + 500;
+}
+
+void handleUpdateUpload() {
+  HTTPUpload &upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    updateAuthorized = server.authenticate("admin", MASK_OTA_PASSWORD);
+    if (updateAuthorized && !Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
+  } else if (upload.status == UPLOAD_FILE_WRITE && updateAuthorized) {
+    if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) Update.printError(Serial);
+  } else if (upload.status == UPLOAD_FILE_END && updateAuthorized) {
+    if (!Update.end(true)) Update.printError(Serial);
+  }
+}
+
+void handleUpdateComplete() {
+  if (!server.authenticate("admin", MASK_OTA_PASSWORD)) {
+    server.requestAuthentication();
+    return;
+  }
+  if (!updateAuthorized || Update.hasError()) {
+    server.send(500, "text/plain", "Firmware update failed");
+    return;
+  }
+  server.send(200, "text/plain", "Update complete; rebooting");
+  restartAt = millis() + 500;
+}
+
+void handleCaptivePortal() {
+  server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+  server.send(302, "text/plain", "Redirecting to mask controls");
+}
+
+void handleMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
+  if (strcmp(topic, "programmable-led-mask/command") != 0 || length > 32) return;
+  String command;
+  for (unsigned int index = 0; index < length; ++index) command += static_cast<char>(payload[index]);
+  if (command.startsWith("mode:")) {
+    const int requested = command.substring(5).toInt();
+    if (requested >= 0 && requested < MODE_COUNT) pendingMqttMode = requested;
+  } else if (command.startsWith("brightness:")) {
+    pendingMqttBrightness = command.substring(11).toInt();
+  }
+}
+
+void maintainMqtt(uint32_t now) {
+  if (strlen(MQTT_HOST) == 0 || WiFi.status() != WL_CONNECTED) return;
+  if (!mqttClient.connected() && now - lastMqttAttemptAt >= 15000) {
+    lastMqttAttemptAt = now;
+    const String clientId = "led-mask-" + String(static_cast<uint32_t>(ESP.getEfuseMac()), HEX);
+    bool connected;
+    if (strlen(MQTT_USER) > 0) connected = mqttClient.connect(clientId.c_str(), MQTT_USER, MQTT_PASSWORD);
+    else connected = mqttClient.connect(clientId.c_str());
+    if (connected) mqttClient.subscribe("programmable-led-mask/command");
+  }
+  if (mqttClient.connected()) {
+    mqttClient.loop();
+    if (now - lastMqttPublishAt >= 1000) {
+      lastMqttPublishAt = now;
+      const String payload = statusJson();
+      mqttClient.publish("programmable-led-mask/status", payload.c_str(), false);
+    }
+  }
+}
+
+void mqttTask(void *parameter) {
+  (void)parameter;
+  for (;;) {
+    maintainMqtt(millis());
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+void onWebSocketEvent(uint8_t client, WStype_t type, uint8_t *payload, size_t length) {
+  (void)payload;
+  (void)length;
+  if (type == WStype_CONNECTED) {
+    String initialStatus = statusJson();
+    webSocket.sendTXT(client, initialStatus);
+  }
+}
+
+void updateStatusLed(uint32_t now) {
+  const bool errorState = !imuReady || micFault;
+  const uint32_t interval = errorState ? 120 : (WiFi.status() == WL_CONNECTED ? 0 : 700);
+  if (interval == 0) {
+    statusLedState = HIGH;
+  } else if (now - lastStatusLedAt >= interval) {
+    lastStatusLedAt = now;
+    statusLedState = !statusLedState;
+  }
+  digitalWrite(STATUS_LED_PIN, statusLedState);
 }
 
 void setupPhoneControl() {
-  WiFi.mode(WIFI_AP);
-  if (!WiFi.softAP(WIFI_SSID, WIFI_PASSWORD)) {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP_STA);
+  if (!WiFi.softAP(MASK_AP_SSID, MASK_AP_PASSWORD)) {
     Serial.println("Could not start Wi-Fi access point");
   }
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  if (strlen(WIFI_STA_SSID_1) > 0) wifiMulti.addAP(WIFI_STA_SSID_1, WIFI_STA_PASSWORD_1);
+  if (strlen(WIFI_STA_SSID_2) > 0) wifiMulti.addAP(WIFI_STA_SSID_2, WIFI_STA_PASSWORD_2);
+  if (strlen(WIFI_STA_SSID_3) > 0) wifiMulti.addAP(WIFI_STA_SSID_3, WIFI_STA_PASSWORD_3);
   server.on("/", HTTP_GET, handleRoot);
   server.on("/mode", HTTP_GET, handleMode);
   server.on("/brightness", HTTP_GET, handleBrightness);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/settings", HTTP_POST, handleSettings);
+  server.on("/calibrate", HTTP_POST, handleCalibrate);
+  server.on("/preset", HTTP_GET, handlePreset);
+  server.on("/face", HTTP_POST, handleFace);
+  server.on("/face", HTTP_GET, handleFaceRead);
+  server.on("/sleep", HTTP_POST, handleSleep);
+  server.on("/reboot", HTTP_POST, handleReboot);
+  server.on("/update", HTTP_POST, handleUpdateComplete, handleUpdateUpload);
+  server.onNotFound(handleCaptivePortal);
   server.begin();
+  webSocket.begin();
+  webSocket.onEvent(onWebSocketEvent);
+  MDNS.begin("halloweenmask");
+  ArduinoOTA.setHostname("halloweenmask");
+  ArduinoOTA.setPassword(MASK_OTA_PASSWORD);
+  ArduinoOTA.begin();
+  otaReady = true;
+  if (strlen(MQTT_HOST) > 0) {
+    mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+    mqttClient.setCallback(handleMqttMessage);
+    mqttClient.setSocketTimeout(1);
+    mqttClient.setBufferSize(512);
+    xTaskCreatePinnedToCore(mqttTask, "mask-mqtt", 6144, nullptr, 1, nullptr, 0);
+  }
   Serial.print("Phone control: connect to ");
-  Serial.print(WIFI_SSID);
+  Serial.print(MASK_AP_SSID);
   Serial.print(" and open http://");
   Serial.println(WiFi.softAPIP());
+  Serial.println("Also available at http://halloweenmask.local");
 }
 
 bool writeImuRegister(uint8_t address, uint8_t reg, uint8_t value) {
@@ -219,6 +636,8 @@ bool beginImu() {
   for (uint8_t address : candidates) {
     Wire.beginTransmission(address);
     if (Wire.endTransmission() != 0) continue;
+    uint8_t identity = 0;
+    if (!readImuBytes(address, 0x75, &identity, 1) || identity != 0x70) continue;
     if (writeImuRegister(address, 0x6B, 0x00) &&  // Exit sleep
         writeImuRegister(address, 0x1C, 0x00)) {  // Accelerometer +/-2 g
       imuAddress = address;
@@ -237,9 +656,21 @@ void readButton(uint32_t now) {
   if (now - buttonChangedAt >= BUTTON_DEBOUNCE_MS && reading != buttonStableState) {
     buttonStableState = reading;
     if (buttonStableState == LOW) {
+      buttonDownAt = now;
+      factoryResetHandled = false;
       currentMode = (currentMode + 1) % MODE_COUNT;
       saveSettings();
+    } else {
+      buttonDownAt = 0;
+      factoryResetHandled = false;
     }
+  }
+  if (buttonStableState == LOW && !factoryResetHandled &&
+      now - buttonDownAt >= FACTORY_RESET_HOLD_MS) {
+    factoryResetHandled = true;
+    if (preferencesReady) preferences.clear();
+    Serial.println("Factory reset requested; rebooting with defaults");
+    ESP.restart();
   }
 }
 
@@ -253,6 +684,13 @@ void readSensors(uint32_t now) {
   if (USE_ANALOG_SOUND && now - lastMicSampleAt >= MIC_SAMPLE_INTERVAL_MS) {
     lastMicSampleAt = now;
     const float sample = static_cast<float>(analogRead(SOUND_ANALOG_PIN));
+    if (sample <= 4.0f || sample >= 4091.0f) {
+      if (micRailSince == 0) micRailSince = now;
+      if (now - micRailSince >= 1000) micFault = true;
+    } else {
+      micRailSince = 0;
+      micFault = false;
+    }
     if (!micBaselineReady) {
       micBaseline = sample;
       micBaselineReady = true;
@@ -263,8 +701,8 @@ void readSensors(uint32_t now) {
       micBaseline += (sample - micBaseline) * 0.002f;
     }
 
-    const float scaledLevel = (micEnvelope - MIC_NOISE_GATE) *
-                              (255.0f / (MIC_FULL_SCALE - MIC_NOISE_GATE));
+    const float scaledLevel = (micEnvelope - micNoiseGate) *
+                  (255.0f / (micFullScale - micNoiseGate));
     soundLevel = scaledLevel <= 0.0f ? 0 :
                  scaledLevel >= 255.0f ? 255 : static_cast<uint8_t>(scaledLevel);
     if (digitalSoundDetected && soundLevel < 70) soundLevel = 70;
@@ -272,6 +710,26 @@ void readSensors(uint32_t now) {
     soundLevel = 180;
   } else if (now >= soundUntil && !USE_ANALOG_SOUND) {
     soundLevel = 0;
+  }
+
+  if (micFault) {
+    const bool fallbackTrigger = digitalRead(SOUND_PIN) == SOUND_ACTIVE_LEVEL;
+    soundLevel = fallbackTrigger ? 180 : 0;
+  }
+
+  if (now - lastBatteryReadAt >= BATTERY_SAMPLE_INTERVAL_MS) {
+    lastBatteryReadAt = now;
+    const float measured = analogReadMilliVolts(BATTERY_SENSE_PIN) *
+                           BATTERY_DIVIDER_RATIO / 1000.0f;
+    if (measured >= 2.5f && measured <= 7.0f) {
+      batteryVoltage = batteryReady ? batteryVoltage * 0.75f + measured * 0.25f : measured;
+      batteryReady = true;
+      batteryPercent = constrain((batteryVoltage - BATTERY_EMPTY_V) *
+                                 (100.0f / (BATTERY_FULL_V - BATTERY_EMPTY_V)), 0.0f, 100.0f);
+      const uint8_t safeBrightness = batteryVoltage < BATTERY_CRITICAL_V ?
+                                     min<uint8_t>(currentBrightness, 12) : currentBrightness;
+      FastLED.setBrightness(safeBrightness);
+    }
   }
 
   if (!imuReady || now - lastImuReadAt < IMU_INTERVAL_MS) return;
@@ -286,14 +744,15 @@ void readSensors(uint32_t now) {
 
   const int16_t accelY = static_cast<int16_t>((raw[2] << 8) | raw[3]);
   const int16_t accelZ = static_cast<int16_t>((raw[4] << 8) | raw[5]);
-  rollDegrees = atan2f(static_cast<float>(accelY), static_cast<float>(accelZ)) * 180.0f / PI;
+  rawRollDegrees = atan2f(static_cast<float>(accelY), static_cast<float>(accelZ)) * 180.0f / PI;
+  rollDegrees = rawRollDegrees - rollZero;
   const float sidewaysTilt = fabsf(rollDegrees);
-  if (!tiltOverride && sidewaysTilt >= TILT_ENTER_DEGREES) tiltOverride = true;
-  if (tiltOverride && sidewaysTilt <= TILT_EXIT_DEGREES) tiltOverride = false;
+  if (!tiltOverride && sidewaysTilt >= tiltEnterDegrees) tiltOverride = true;
+  if (tiltOverride && sidewaysTilt <= tiltExitDegrees) tiltOverride = false;
 }
 
 void scheduleNextBlink(uint32_t now) {
-  nextBlinkAt = now + 2800 + random(0, 1800);
+  nextBlinkAt = now + blinkIntervalMs + random(0, 800);
 }
 
 void updateEyes(uint32_t now) {
@@ -364,6 +823,15 @@ void updateEyes(uint32_t now) {
 }
 
 void updateMouth(uint32_t now) {
+  if (micFault && soundLevel == 0) {
+    const uint8_t breathing = static_cast<uint8_t>(10 + 18 * (0.5f + 0.5f * sinf(now / 700.0f)));
+    for (uint8_t x = 0; x < 8; ++x) {
+      leds[MOUTH_START + x] = modeColor();
+      leds[MOUTH_START + x].nscale8(breathing);
+    }
+    return;
+  }
+
   uint8_t level = soundLevel;
   if (level == 0 && static_cast<int32_t>(soundUntil - now) > 0) level = 70;
   const CRGB color = modeColor();
@@ -397,7 +865,9 @@ void updateGlitch(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  if (!USE_ANALOG_SOUND) pinMode(SOUND_PIN, INPUT);
+  pinMode(SOUND_PIN, INPUT_PULLUP);
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  digitalWrite(STATUS_LED_PIN, LOW);
   analogReadResolution(12);
 
   FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, LED_COUNT);
@@ -405,11 +875,24 @@ void setup() {
   FastLED.setBrightness(currentBrightness);
   FastLED.clear(true);
 
+  esp_task_wdt_config_t watchdogConfig = {
+      .timeout_ms = 5000,
+      .idle_core_mask = 0,
+      .trigger_panic = true,
+  };
+  esp_err_t watchdogResult = esp_task_wdt_reconfigure(&watchdogConfig);
+  if (watchdogResult == ESP_ERR_INVALID_STATE) watchdogResult = esp_task_wdt_init(&watchdogConfig);
+  if (watchdogResult == ESP_OK && esp_task_wdt_status(NULL) == ESP_ERR_NOT_FOUND) {
+    esp_task_wdt_add(NULL);
+  }
+
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   imuReady = beginImu();
   Serial.println(imuReady ? "MPU-6500 ready" : "MPU-6500 not found; continuing without tilt override");
 
   randomSeed(esp_random());
+  bootAt = millis();
+  lastFrameCountAt = bootAt;
   scheduleNextBlink(millis());
   setupPhoneControl();
 }
@@ -417,18 +900,69 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
   server.handleClient();
+  dnsServer.processNextRequest();
+  webSocket.loop();
+  if (otaReady) ArduinoOTA.handle();
+  maintainMqtt(now);
+  if (now - lastWifiCheckAt >= 5000) {
+    lastWifiCheckAt = now;
+    if (WiFi.status() != WL_CONNECTED &&
+        (strlen(WIFI_STA_SSID_1) > 0 || strlen(WIFI_STA_SSID_2) > 0 || strlen(WIFI_STA_SSID_3) > 0)) {
+      wifiMulti.run(1);
+    }
+  }
   readButton(now);
   readSensors(now);
+  if (pendingMqttMode >= 0) {
+    currentMode = static_cast<uint8_t>(pendingMqttMode);
+    pendingMqttMode = -1;
+    saveSettings();
+  }
+  if (pendingMqttBrightness >= 0) {
+    currentBrightness = static_cast<uint8_t>(constrain(pendingMqttBrightness, 1, brightnessCap));
+    pendingMqttBrightness = -1;
+    FastLED.setBrightness(currentBrightness);
+    saveSettings();
+  }
 
   if (now - lastFrameAt >= FRAME_INTERVAL_MS) {
     lastFrameAt = now;
+    ++frameCount;
     FastLED.clear();
     if (tiltOverride) {
       updateGlitch(now);
     } else {
       updateEyes(now);
+      if (customEyePixelsEnabled) {
+        for (uint16_t pixel = 0; pixel < 128; ++pixel) {
+          const uint32_t rgb = customEyePixels[pixel];
+          leds[pixel] = CRGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        }
+      }
       updateMouth(now);
+    }
+    if (batteryReady && batteryVoltage < BATTERY_LOW_WARNING_V && (now / 300) % 2 == 0) {
+      for (uint8_t x = 0; x < 8; ++x) leds[MOUTH_START + x] = CRGB(255, 65, 0);
     }
     FastLED.show();
   }
+  if (now - lastFrameCountAt >= 1000) {
+    framesPerSecond = frameCount;
+    frameCount = 0;
+    lastFrameCountAt = now;
+  }
+  if (now - lastStatusBroadcastAt >= 200) {
+    lastStatusBroadcastAt = now;
+    String liveStatus = statusJson();
+    webSocket.broadcastTXT(liveStatus);
+  }
+  updateStatusLed(now);
+  if (sleepAt != 0 && static_cast<int32_t>(now - sleepAt) >= 0) {
+    FastLED.clear(true);
+    digitalWrite(STATUS_LED_PIN, LOW);
+    esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BUTTON_PIN), 0);
+    esp_deep_sleep_start();
+  }
+  if (restartAt != 0 && static_cast<int32_t>(now - restartAt) >= 0) ESP.restart();
+  esp_task_wdt_reset();
 }
