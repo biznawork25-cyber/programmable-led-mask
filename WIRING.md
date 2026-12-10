@@ -12,8 +12,13 @@
 | MPU-6500 SDA | GPIO 21 | I2C SDA. |
 | MPU-6500 SCL | GPIO 22 | I2C SCL. |
 | Diagnostic LED | GPIO 2 | Onboard LED on many DevKit boards; polarity/availability varies by board. |
+| IR receiver signal | GPIO 26 | Optional 38 kHz NEC receiver module; power it from 3.3 V and share ground. |
 
 GPIO 2 is solid when a station network is connected, slow blinking while operating from the mask AP only, and fast blinking for an IMU or microphone fault. The LED is optional; the board's built-in LED polarity varies. Hold the GPIO 14 button for eight seconds to clear firmware preferences and reboot.
+
+## Optional IR remote
+
+Connect a 38 kHz NEC receiver module output to GPIO 26, VCC to 3.3 V, and GND to common ground. The IR receiver is optional; the existing button and phone UI remain available without it. NEC remote key mapping: Power toggles LEDs, 0 Friendly, 1 Angry, 2 Happy, 3 Sad, 4 Neon Pulse, 5 Spectrum, 6 Scanner, 7 Dead, 8 Spooky, EQ cycles forward, and VOL- cycles backward. Other NEC keys are ignored.
 
 ## Battery monitor divider
 

@@ -28,7 +28,8 @@ A four-cell NiMH holder is nominally 4.8 V and may sag under LED load; it is not
 
 ## Features and hardware notes
 
-- Button cycles six expressions: Friendly, Angry, Scanner, Neon Pulse, Spooky, and Spectrum. Mode and brightness are saved in ESP32 nonvolatile storage and restored after reboot.
+- Button cycles nine expressions: Friendly, Angry, Scanner, Neon Pulse, Spooky, Spectrum, Happy, Sad, and Dead. Mode and brightness are saved in ESP32 nonvolatile storage and restored after reboot.
+- An optional NEC IR remote on GPIO 26 can power the display on/off, select expressions by number, and cycle modes. The IR receiver is not required for normal operation; see `WIRING.md` for the key map.
 - Hold the mode button for eight seconds to restore settings to defaults. Temporary tilt glitches are only an output overlay; they do not alter the selected mode.
 - Sound amplitude is sampled from KY-037 AO on GPIO 34 and drives the mouth bar. Adjust `MIC_NOISE_GATE` and `MIC_FULL_SCALE` in the sketch for the microphone and environment. The default analog mode does not read DO, so GPIO 27 can remain disconnected. To use digital-trigger fallback instead, set `USE_ANALOG_SOUND` to `false` and wire DO to GPIO 27. Never apply more than 3.3 V to ESP32 GPIO 34; power the sensor from 3.3 V or use a suitable divider if its AO can exceed that.
 - The analog microphone path tracks a slow baseline and a fast-attack/slow-release envelope. A rail-stuck AO is reported and falls back to DO, then a soft breathing mouth if no sound is detected.
@@ -39,7 +40,7 @@ A four-cell NiMH holder is nominally 4.8 V and may sag under LED load; it is not
 - The mask always starts its own Wi-Fi AP, so controls remain available even when STA credentials fail. Up to three optional networks can be configured for mDNS and ArduinoOTA. A captive DNS redirect points phone browsers to the control page; it does not provide internet access.
 - Live diagnostics use WebSocket at about 5 Hz and show battery, sound, roll, FPS, firmware version, uptime, and Wi-Fi state. HTTP routes use ESPAsyncWebServer so file transfers do not require synchronous `handleClient()` polling. `http://halloweenmask.local` is advertised with mDNS.
 - PlatformIO OTA and authenticated browser firmware upload are available. The HTTP upload login is `admin`; set a unique OTA password in local secrets before using it. Hold the button eight seconds for a factory reset.
-- Optional MQTT publishes JSON status to `programmable-led-mask/status` and accepts `mode:<0-5>` or `brightness:<1-70>` on `programmable-led-mask/command`. Home Assistant MQTT discovery creates battery, sound, roll, FPS, firmware, expression, and brightness entities. Set `MQTT_HOST` and credentials in local `secrets.h`; discovery is disabled with MQTT when the host is empty. The broker must be reachable over a configured STA network.
+- Optional MQTT publishes JSON status to `programmable-led-mask/status` and accepts `mode:<0-8>`, `brightness:<1-70>`, `power:on`, or `power:off` on `programmable-led-mask/command`. Home Assistant MQTT discovery creates battery, sound, roll, FPS, firmware, expression, brightness, and display-power entities. Set `MQTT_HOST` and credentials in local `secrets.h`; discovery is disabled with MQTT when the host is empty. The broker must be reachable over a configured STA network.
 - Battery divider calibration uses a multimeter reading entered in the dashboard and stores a bounded scale correction in NVS. It calibrates the measurement, not NiMH state-of-charge chemistry.
 - A task watchdog reboots the MCU if the main loop stops making progress. The hardware brownout detector remains enabled; correct supply sag instead of disabling it.
 - GPIO 2 status LED: solid with a STA connection, slow blink in AP-only mode, fast blink when IMU or mic diagnostics report a fault. Board LED polarity/availability varies.
@@ -48,7 +49,7 @@ A four-cell NiMH holder is nominally 4.8 V and may sag under LED load; it is not
 
 1. Copy `firmware/programmable_led_mask/secrets.h.example` to `firmware/programmable_led_mask/secrets.h` and set unique AP/OTA passwords. `secrets.h` is ignored by Git.
 2. Open the `firmware/programmable_led_mask` folder as the sketch; its `.ino` file and folder already have matching names.
-3. Install **FastLED**, **ESPAsyncWebServer**, **AsyncTCP**, **WebSockets**, and **PubSubClient** through Library Manager. (PlatformIO installs them automatically.)
+3. Install **FastLED**, **ESPAsyncWebServer**, **AsyncTCP**, **WebSockets**, **PubSubClient**, and **IRremote** through Library Manager. (PlatformIO installs them automatically.)
 4. Install the Espressif ESP32 board package and select an ESP32 Dev Module board and the correct serial port.
 5. Open `firmware/programmable_led_mask/programmable_led_mask.ino`, select an OTA-capable 4 MB partition scheme matching `partitions.csv`, then compile and upload. The Arduino IDE's default partition scheme may not have room for OTA.
 6. Open Serial Monitor at 115200 baud. Join the AP name in `secrets.h` and visit `http://192.168.4.1` or `http://halloweenmask.local`.
@@ -69,7 +70,7 @@ PlatformIO uses `platformio_src/main.cpp` as its entry point; the Arduino IDE op
 
 ## GitHub releases
 
-The workflow at `.github/workflows/ci.yml` builds on pushes and pull requests. `.github/workflows/release.yml` builds and attaches firmware to a GitHub Release when a version tag such as `v1.2.0` is pushed.
+The workflow at `.github/workflows/ci.yml` builds on pushes and pull requests. `.github/workflows/release.yml` builds and attaches firmware to a GitHub Release when a version tag such as `v1.3.0` is pushed.
 
 ## Hardware-dependent and future integrations
 

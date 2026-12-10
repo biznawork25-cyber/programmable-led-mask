@@ -4,6 +4,7 @@
 #include <ESPAsyncWebServer.h>
 #include <FastLED.h>
 #include <ESPmDNS.h>
+#include <IRremote.hpp>
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <Update.h>
@@ -55,11 +56,12 @@ constexpr uint8_t SOUND_PIN = 27;
 constexpr uint8_t SOUND_ANALOG_PIN = 34;
 constexpr uint8_t BATTERY_SENSE_PIN = 35;
 constexpr uint8_t STATUS_LED_PIN = 2;
+constexpr uint8_t IR_RECEIVE_PIN = 26;
 constexpr uint8_t I2C_SDA_PIN = 21;
 constexpr uint8_t I2C_SCL_PIN = 22;
 constexpr uint8_t HARD_BRIGHTNESS_LIMIT = 70;
 constexpr uint8_t DEFAULT_BRIGHTNESS = 45;
-constexpr uint8_t MODE_COUNT = 6;
+constexpr uint8_t MODE_COUNT = 9;
 constexpr uint8_t EYE_SIZE = 8;
 constexpr uint8_t LEFT_EYE_START = 0;
 constexpr uint8_t RIGHT_EYE_START = 64;
@@ -74,7 +76,7 @@ constexpr float DEFAULT_MIC_FULL_SCALE = 320.0f;
 constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
 constexpr float BATTERY_LOW_WARNING_V = 4.6f;
 constexpr float BATTERY_CRITICAL_V = 4.4f;
-constexpr char FIRMWARE_VERSION_TEXT[] = "1.2.0";
+constexpr char FIRMWARE_VERSION_TEXT[] = "1.3.0";
 
 CRGB leds[LED_COUNT];
 AsyncWebServer server(80);
@@ -89,6 +91,7 @@ uint8_t currentMode = 0;
 uint8_t currentBrightness = DEFAULT_BRIGHTNESS;
 uint8_t brightnessCap = HARD_BRIGHTNESS_LIMIT;
 uint8_t soundLevel = 0;
+bool displayEnabled = true;
 bool imuReady = false;
 bool tiltOverride = false;
 bool preferencesReady = false;
@@ -138,7 +141,7 @@ uint32_t sleepAt = 0;
 uint8_t statusLedState = LOW;
 bool blinkActive = false;
 bool factoryResetHandled = false;
-uint32_t savedModeColors[MODE_COUNT] = {0x5AFF96, 0xFF1812, 0x23E6BE, 0xD22DFF, 0xFF7D12, 0xD22DFF};
+uint32_t savedModeColors[MODE_COUNT] = {0x5AFF96, 0xFF1812, 0x23E6BE, 0xD22DFF, 0xFF7D12, 0xD22DFF, 0x00C864, 0x2878FF, 0x808080};
 bool savedModeColorEnabled[MODE_COUNT] = {};
 uint32_t customEyePixels[128] = {};
 uint32_t faceUploadPixels[128] = {};
@@ -149,6 +152,7 @@ bool faceUploadValid = true;
 bool faceUploadComplete = false;
 volatile int pendingMqttMode = -1;
 volatile int pendingMqttBrightness = -1;
+volatile int pendingMqttDisplay = -1;
 
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 35;
 constexpr uint32_t FRAME_INTERVAL_MS = 30;
@@ -185,6 +189,8 @@ label{display:flex;justify-content:space-between;align-items:center;margin:14px 
 <button class="mode" data-mode="0">01 &nbsp; Friendly</button><button class="mode" data-mode="1">02 &nbsp; Angry</button>
 <button class="mode" data-mode="2">03 &nbsp; Scanner</button><button class="mode" data-mode="3">04 &nbsp; Neon pulse</button>
 <button class="mode" data-mode="4">05 &nbsp; Spooky</button><button class="mode" data-mode="5">06 &nbsp; Spectrum</button>
+<button class="mode" data-mode="6">07 &nbsp; Happy</button><button class="mode" data-mode="7">08 &nbsp; Sad</button>
+<button class="mode" data-mode="8">09 &nbsp; Dead</button>
 </div></section>
 <section><h2>Pixel face</h2><label for="faceColor">Brush color <input id="faceColor" type="color" value="#ffffff"></label><div class="eye-grids"><div><div class="eye-title">Left eye</div><div class="eye-grid" id="leftEyeGrid"></div></div><div><div class="eye-title">Right eye</div><div class="eye-grid" id="rightEyeGrid"></div></div></div><button class="action primary" id="saveFace">Save face</button><button class="action" id="clearFace">Clear face</button><button class="action" id="animatedEyes">Use animated eyes</button><form action="/facefile" method="post" enctype="multipart/form-data"><input type="file" name="face" accept=".txt,.hex,text/plain" required><button class="action" type="submit">Upload RGB text</button></form><p class="hint">Upload exactly 128 six-digit RGB colors (768 hex digits); commas and whitespace are allowed. Pixel art replaces eye animation; sound-reactive mouth remains active.</p></section>
 <section><h2>Brightness</h2><label for="brightness">LED output <span id="brightnessValue">45 / 70</span></label>
@@ -201,13 +207,13 @@ label{display:flex;justify-content:space-between;align-items:center;margin:14px 
 <section><h2>Presets</h2><div class="readings" id="presets"></div></section>
 <section><h2>Live state</h2><div class="readings"><div class="reading">Battery <strong id="battery">--</strong></div><div class="reading">Audio <strong id="soundLevel">0%</strong></div><div class="reading">Tilt <strong id="tilt">--</strong></div><div class="reading">FPS <strong id="fps">--</strong></div></div>
 <p class="hint">Mode <span id="modeName">Friendly</span> · <span id="connection">AP fallback</span> · <span id="version">v--</span> · uptime <span id="uptime">--</span></p>
-<button class="action" id="reboot">Reboot</button><button class="action" id="sleep">Deep sleep</button></section>
+<button class="action" id="displayPower">Turn LEDs off</button><button class="action" id="reboot">Reboot</button><button class="action" id="sleep">Deep sleep</button></section>
 <section><h2>Firmware update</h2><form action="/update" method="post" enctype="multipart/form-data"><input type="file" name="firmware" accept=".bin" required><button class="action primary" type="submit">Upload firmware</button></form><p class="hint">Requires admin authentication. PlatformIO OTA is also available on the configured Wi-Fi network.</p></section>
 <section><h2>Sensor details</h2><div>Head roll: <span id="rawTilt">--</span></div><div style="margin-top:10px">Battery state: <span id="batteryState">--</span></div><label for="batteryReference">Pack voltage from multimeter</label><input id="batteryReference" type="number" min="3.8" max="6.2" step="0.01" placeholder="e.g. 4.92"><button class="action" id="calibrateBattery">Calibrate divider</button><p class="hint">Measure the connected pack with a multimeter, then enter that reading. Percentage remains an approximate NiMH estimate.</p>
 <p class="hint">The mask creates its own Wi-Fi network; internet access is not required.</p></section>
 </main>
 <script>
-const names=['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum'];
+const names=['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum','Happy','Sad','Dead'];
 const status=document.querySelector('#status'),modeName=document.querySelector('#modeName'),tilt=document.querySelector('#tilt'),soundLevel=document.querySelector('#soundLevel');
 async function send(path){try{const r=await fetch(path);if(!r.ok)throw Error();status.textContent='Connected'}catch(e){status.textContent='Reconnecting…'}}
 document.querySelectorAll('.mode').forEach(b=>b.addEventListener('click',()=>send('/mode?value='+b.dataset.mode)));
@@ -220,9 +226,9 @@ function showValue(id,value){document.querySelector('#'+id+'Value').textContent=
 function setControl(id,value,label){const el=document.querySelector('#'+id);if(document.activeElement!==el)el.value=value;showValue(id,label)}
 async function saveTuning(){const q=new URLSearchParams({cap:document.querySelector('#cap').value,tilt:document.querySelector('#tiltThreshold').value,hysteresis:document.querySelector('#hysteresis').value,micGate:document.querySelector('#micGate').value,micScale:document.querySelector('#micScale').value,blink:document.querySelector('#blink').value});await fetch('/settings',{method:'POST',body:q})}
 controls.forEach(id=>{const el=document.querySelector('#'+id);el.addEventListener('input',()=>{const v=el.value;showValue(id,id==='blink'?(Number(v)/1000).toFixed(1)+' s':id==='tiltThreshold'||id==='hysteresis'?v+'°':v)});el.addEventListener('change',saveTuning)});
-document.querySelector('#color').addEventListener('change',()=>fetch('/settings',{method:'POST',body:new URLSearchParams({color:document.querySelector('#color').value.slice(1)})}));document.querySelector('#calibrate').addEventListener('click',()=>fetch('/calibrate',{method:'POST'}));document.querySelector('#calibrateBattery').addEventListener('click',async()=>{const r=await fetch('/settings',{method:'POST',body:new URLSearchParams({batteryReference:document.querySelector('#batteryReference').value})});status.textContent=await r.text()});document.querySelector('#reboot').addEventListener('click',()=>fetch('/reboot',{method:'POST'}));document.querySelector('#sleep').addEventListener('click',()=>fetch('/sleep',{method:'POST'}));
+document.querySelector('#color').addEventListener('change',()=>fetch('/settings',{method:'POST',body:new URLSearchParams({color:document.querySelector('#color').value.slice(1)})}));document.querySelector('#calibrate').addEventListener('click',()=>fetch('/calibrate',{method:'POST'}));document.querySelector('#calibrateBattery').addEventListener('click',async()=>{const r=await fetch('/settings',{method:'POST',body:new URLSearchParams({batteryReference:document.querySelector('#batteryReference').value})});status.textContent=await r.text()});document.querySelector('#displayPower').addEventListener('click',()=>fetch('/display',{method:'POST'}));document.querySelector('#reboot').addEventListener('click',()=>fetch('/reboot',{method:'POST'}));document.querySelector('#sleep').addEventListener('click',()=>fetch('/sleep',{method:'POST'}));
 document.querySelector('#presets').innerHTML=Array.from({length:5},(_,i)=>`<div class="reading">Preset ${i+1}<br><button class="action" data-slot="${i+1}" data-preset="save">Save</button><button class="action" data-slot="${i+1}" data-preset="load">Load</button></div>`).join('');document.querySelectorAll('[data-preset]').forEach(b=>b.addEventListener('click',()=>fetch(`/preset?slot=${b.dataset.slot}&action=${b.dataset.preset}`)));
-function update(s){document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';soundLevel.textContent=Math.round(s.sound*100/255)+'%'+(s.soundFault?' · mic fault':'');tilt.textContent=s.imu?(s.glitch?'GLITCH':'upright'):'IMU unavailable';document.querySelector('#rawTilt').textContent=s.imu?s.roll.toFixed(1)+'°':'--';document.querySelector('#battery').textContent=s.batteryReady?s.battery.toFixed(2)+' V':'not detected';document.querySelector('#batteryState').textContent=s.batteryReady?Math.round(s.batteryPercent)+'%'+(s.battery<4.6?' · low':''):'check divider';document.querySelector('#fps').textContent=s.fps;document.querySelector('#version').textContent='v'+s.version;document.querySelector('#uptime').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime%3600/60)+'m';document.querySelector('#connection').textContent=s.sta?'Wi-Fi + AP':'AP fallback';slider.max=s.cap;if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / '+s.cap}setControl('cap',s.cap,s.cap);setControl('tiltThreshold',s.tiltEnter,s.tiltEnter+'°');setControl('hysteresis',s.tiltEnter-s.tiltExit,(s.tiltEnter-s.tiltExit)+'°');setControl('micGate',s.micGate,s.micGate);setControl('micScale',s.micScale,s.micScale);setControl('blink',s.blink,(s.blink/1000).toFixed(1)+' s');if(document.activeElement!==document.querySelector('#color'))document.querySelector('#color').value=s.color}
+function update(s){document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';document.querySelector('#displayPower').textContent=s.display?'Turn LEDs off':'Turn LEDs on';soundLevel.textContent=Math.round(s.sound*100/255)+'%'+(s.soundFault?' · mic fault':'');tilt.textContent=s.imu?(s.glitch?'GLITCH':'upright'):'IMU unavailable';document.querySelector('#rawTilt').textContent=s.imu?s.roll.toFixed(1)+'°':'--';document.querySelector('#battery').textContent=s.batteryReady?s.battery.toFixed(2)+' V':'not detected';document.querySelector('#batteryState').textContent=s.batteryReady?Math.round(s.batteryPercent)+'%'+(s.battery<4.6?' · low':''):'check divider';document.querySelector('#fps').textContent=s.fps;document.querySelector('#version').textContent='v'+s.version;document.querySelector('#uptime').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime%3600/60)+'m';document.querySelector('#connection').textContent=s.sta?'Wi-Fi + AP':'AP fallback';slider.max=s.cap;if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / '+s.cap}setControl('cap',s.cap,s.cap);setControl('tiltThreshold',s.tiltEnter,s.tiltEnter+'°');setControl('hysteresis',s.tiltEnter-s.tiltExit,(s.tiltEnter-s.tiltExit)+'°');setControl('micGate',s.micGate,s.micGate);setControl('micScale',s.micScale,s.micScale);setControl('blink',s.blink,(s.blink/1000).toFixed(1)+' s');if(document.activeElement!==document.querySelector('#color'))document.querySelector('#color').value=s.color}
 let socket;function connectSocket(){socket=new WebSocket('ws://'+location.hostname+':81/');socket.onopen=()=>status.textContent='Live';socket.onmessage=event=>{try{update(JSON.parse(event.data))}catch(error){status.textContent='Invalid status'}};socket.onclose=()=>{status.textContent='Polling';setTimeout(connectSocket,2500)}}
 connectSocket();setInterval(async()=>{if(!socket||socket.readyState!==WebSocket.OPEN){try{update(await(await fetch('/status')).json())}catch(e){status.textContent='Reconnecting…'}}},2000);
 </script></body></html>
@@ -244,6 +250,9 @@ CRGB modeColor() {
     case 3: return CRGB(210, 45, 255);
     case 4: return CRGB(255, 125, 18);
     case 5: return CHSV(static_cast<uint8_t>(millis() / 16 + soundLevel), 255, 255);
+    case 6: return CRGB(0, 200, 100);
+    case 7: return CRGB(40, 120, 255);
+    case 8: return CRGB(96, 96, 96);
     default: return CRGB(90, 255, 150);
   }
 }
@@ -254,6 +263,7 @@ void loadSettings() {
 
   currentMode = preferences.getUChar("mode", 0);
   if (currentMode >= MODE_COUNT) currentMode = 0;
+  displayEnabled = preferences.getBool("displayOn", true);
     brightnessCap = static_cast<uint8_t>(constrain(
       preferences.getUChar("cap", HARD_BRIGHTNESS_LIMIT), 1, HARD_BRIGHTNESS_LIMIT));
   currentBrightness = static_cast<uint8_t>(constrain(
@@ -287,6 +297,7 @@ void saveSettings() {
   preferences.putBytes("facePx", customEyePixels, sizeof(customEyePixels));
   preferences.putBool("faceOn", customEyePixelsEnabled);
   preferences.putFloat("batteryScale", batteryScale);
+  preferences.putBool("displayOn", displayEnabled);
 }
 
 bool requestHasArg(AsyncWebServerRequest *request, const char *name) {
@@ -310,8 +321,9 @@ void handleMode(AsyncWebServerRequest *request) {
       const uint8_t newMode = static_cast<uint8_t>(requested);
       if (newMode != currentMode) {
         currentMode = newMode;
-        saveSettings();
       }
+      displayEnabled = true;
+      saveSettings();
     }
   }
   request->send(200, "text/plain", "OK");
@@ -324,10 +336,27 @@ void handleBrightness(AsyncWebServerRequest *request) {
     if (newBrightness != currentBrightness) {
       currentBrightness = newBrightness;
       FastLED.setBrightness(currentBrightness);
-      saveSettings();
     }
+    displayEnabled = true;
+    saveSettings();
   }
   request->send(200, "text/plain", "OK");
+}
+
+void setDisplayEnabled(bool enabled) {
+  displayEnabled = enabled;
+  if (!displayEnabled) FastLED.clear(true);
+  saveSettings();
+}
+
+void handleDisplayPower(AsyncWebServerRequest *request) {
+  if (requestHasArg(request, "value")) {
+    const String requested = requestArg(request, "value");
+    setDisplayEnabled(requested == "on" || requested == "1");
+  } else {
+    setDisplayEnabled(!displayEnabled);
+  }
+  request->send(200, "text/plain", displayEnabled ? "Display on" : "Display off");
 }
 
 String statusJson() {
@@ -351,6 +380,7 @@ String statusJson() {
                 ",\"brightness\":" + String(currentBrightness) +
                 ",\"cap\":" + String(brightnessCap) +
                 ",\"sound\":" + String(soundLevel) +
+                ",\"display\":" + String(displayEnabled ? "true" : "false") +
                 ",\"color\":\"#" + String(colorText) + "\"" +
                 ",\"soundFault\":" + String(micFault ? "true" : "false") +
                 ",\"imu\":" + String(imuReady ? "true" : "false") +
@@ -611,6 +641,10 @@ void handleMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
     if (requested >= 0 && requested < MODE_COUNT) pendingMqttMode = requested;
   } else if (command.startsWith("brightness:")) {
     pendingMqttBrightness = command.substring(11).toInt();
+  } else if (command == "power:on") {
+    pendingMqttDisplay = 1;
+  } else if (command == "power:off") {
+    pendingMqttDisplay = 0;
   }
 }
 
@@ -637,10 +671,10 @@ void publishHaDiscovery() {
   const char *modeConfig =
       "{\"name\":\"Expression\",\"unique_id\":\"programmable_led_mask_mode\","
       "\"state_topic\":\"programmable-led-mask/status\","
-      "\"value_template\":\"{{ ['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum'][value_json.mode] }}\","
+      "\"value_template\":\"{{ ['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum','Happy','Sad','Dead'][value_json.mode] }}\","
       "\"command_topic\":\"programmable-led-mask/command\","
-      "\"command_template\":\"mode:{{ ['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum'].index(value) }}\","
-      "\"options\":[\"Friendly\",\"Angry\",\"Scanner\",\"Neon pulse\",\"Spooky\",\"Spectrum\"],"
+      "\"command_template\":\"mode:{{ ['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum','Happy','Sad','Dead'].index(value) }}\","
+      "\"options\":[\"Friendly\",\"Angry\",\"Scanner\",\"Neon pulse\",\"Spooky\",\"Spectrum\",\"Happy\",\"Sad\",\"Dead\"],"
       "\"device\":{\"identifiers\":[\"programmable_led_mask\"],\"name\":\"Programmable LED Mask\",\"manufacturer\":\"biznawork25-cyber\"}}";
   mqttClient.publish("homeassistant/select/programmable_led_mask/mode/config", modeConfig, true);
 
@@ -651,6 +685,15 @@ void publishHaDiscovery() {
       "\"min\":1,\"max\":70,\"step\":1,\"mode\":\"slider\","
       "\"device\":{\"identifiers\":[\"programmable_led_mask\"],\"name\":\"Programmable LED Mask\",\"manufacturer\":\"biznawork25-cyber\"}}";
   mqttClient.publish("homeassistant/number/programmable_led_mask/brightness/config", brightnessConfig, true);
+
+  const char *displayConfig =
+      "{\"name\":\"Display power\",\"unique_id\":\"programmable_led_mask_display_power\","
+      "\"state_topic\":\"programmable-led-mask/status\","
+      "\"value_template\":\"{{ 'ON' if value_json.display else 'OFF' }}\","
+      "\"command_topic\":\"programmable-led-mask/command\","
+      "\"payload_on\":\"power:on\",\"payload_off\":\"power:off\",\"state_on\":\"ON\",\"state_off\":\"OFF\","
+      "\"device\":{\"identifiers\":[\"programmable_led_mask\"],\"name\":\"Programmable LED Mask\",\"manufacturer\":\"biznawork25-cyber\"}}";
+  mqttClient.publish("homeassistant/switch/programmable_led_mask/display_power/config", displayConfig, true);
 }
 
 void maintainMqtt(uint32_t now) {
@@ -718,6 +761,7 @@ void setupPhoneControl() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/mode", HTTP_GET, handleMode);
   server.on("/brightness", HTTP_GET, handleBrightness);
+  server.on("/display", HTTP_POST, handleDisplayPower);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/settings", HTTP_POST, handleSettings);
   server.on("/calibrate", HTTP_POST, handleCalibrate);
@@ -785,6 +829,40 @@ bool beginImu() {
   return false;
 }
 
+void setRemoteMode(uint8_t requestedMode) {
+  if (requestedMode >= MODE_COUNT) return;
+  currentMode = requestedMode;
+  displayEnabled = true;
+  saveSettings();
+}
+
+void readIrRemote() {
+  if (!IrReceiver.decode()) return;
+  const IRData decoded = IrReceiver.decodedIRData;
+  if (decoded.protocol == NEC && !(decoded.flags & IRDATA_FLAGS_IS_REPEAT)) {
+    const uint8_t command = decoded.command;
+    if (command == 0xA2) {
+      setDisplayEnabled(!displayEnabled);
+    } else if (displayEnabled) {
+      switch (command) {
+        case 0x68: setRemoteMode(0); break;
+        case 0x30: setRemoteMode(1); break;
+        case 0x18: setRemoteMode(6); break;
+        case 0x7A: setRemoteMode(7); break;
+        case 0x10: setRemoteMode(3); break;
+        case 0x38: setRemoteMode(5); break;
+        case 0x5A: setRemoteMode(2); break;
+        case 0x42: setRemoteMode(8); break;
+        case 0x4A: setRemoteMode(4); break;
+        case 0x98: setRemoteMode((currentMode + 1) % MODE_COUNT); break;
+        case 0xA8: setRemoteMode((currentMode + MODE_COUNT - 1) % MODE_COUNT); break;
+        default: break;
+      }
+    }
+  }
+  IrReceiver.resume();
+}
+
 void readButton(uint32_t now) {
   const bool reading = digitalRead(BUTTON_PIN);
   if (reading != buttonLastReading) {
@@ -797,6 +875,7 @@ void readButton(uint32_t now) {
       buttonDownAt = now;
       factoryResetHandled = false;
       currentMode = (currentMode + 1) % MODE_COUNT;
+      displayEnabled = true;
       saveSettings();
     } else {
       buttonDownAt = 0;
@@ -947,12 +1026,26 @@ void updateEyes(uint32_t now) {
         } else if (currentMode == 4) {
           const bool spookyEye = y >= 1 && y <= 6 && x >= 1 && x <= 6;
           if (spookyEye) pixel = centerDistance <= 1 ? CRGB(18, 5, 0) : color;
-        } else {
+        } else if (currentMode == 5) {
           const bool rainbowEye = y >= 1 && y <= 6 && x >= 1 && x <= 6;
           if (rainbowEye) {
             const uint8_t hue = static_cast<uint8_t>(now / 10 + x * 15 + y * 18);
             pixel = CHSV(hue, 240, 255);
           }
+        } else if (currentMode == 6) {
+          const bool happyArc = (y == 2 && (x == 3 || x == 4)) ||
+                                (y == 3 && (x == 2 || x == 5)) ||
+                                (y == 4 && (x == 1 || x == 6));
+          if (happyArc) pixel = color;
+        } else if (currentMode == 7) {
+          const bool sadArc = (y == 2 && (x == 1 || x == 6)) ||
+                              (y == 3 && (x == 2 || x == 5)) ||
+                              (y == 4 && (x == 3 || x == 4));
+          if (sadArc) pixel = color;
+        } else {
+          const bool deadCross = x >= 1 && x <= 6 && y >= 1 && y <= 6 &&
+                                 (x == y || x + y == 7);
+          if (deadCross) pixel = color;
         }
         leds[eyeLedIndex(eyeStart, x, y)] = pixel;
       }
@@ -1007,6 +1100,7 @@ void setup() {
   pinMode(STATUS_LED_PIN, OUTPUT);
   digitalWrite(STATUS_LED_PIN, LOW);
   analogReadResolution(12);
+  IrReceiver.begin(IR_RECEIVE_PIN, DISABLE_LED_FEEDBACK);
 
   FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, LED_COUNT);
   loadSettings();
@@ -1049,24 +1143,33 @@ void loop() {
     }
   }
   readButton(now);
+  readIrRemote();
   readSensors(now);
   if (pendingMqttMode >= 0) {
     currentMode = static_cast<uint8_t>(pendingMqttMode);
+    displayEnabled = true;
     pendingMqttMode = -1;
     saveSettings();
   }
   if (pendingMqttBrightness >= 0) {
     currentBrightness = static_cast<uint8_t>(constrain(pendingMqttBrightness, 1, brightnessCap));
+    displayEnabled = true;
     pendingMqttBrightness = -1;
     FastLED.setBrightness(currentBrightness);
     saveSettings();
+  }
+  if (pendingMqttDisplay >= 0) {
+    setDisplayEnabled(pendingMqttDisplay != 0);
+    pendingMqttDisplay = -1;
   }
 
   if (now - lastFrameAt >= FRAME_INTERVAL_MS) {
     lastFrameAt = now;
     ++frameCount;
     FastLED.clear();
-    if (tiltOverride) {
+    if (!displayEnabled) {
+      FastLED.clear();
+    } else if (tiltOverride) {
       updateGlitch(now);
     } else {
       updateEyes(now);
@@ -1078,7 +1181,7 @@ void loop() {
       }
       updateMouth(now);
     }
-    if (batteryReady && batteryVoltage < BATTERY_LOW_WARNING_V && (now / 300) % 2 == 0) {
+    if (displayEnabled && batteryReady && batteryVoltage < BATTERY_LOW_WARNING_V && (now / 300) % 2 == 0) {
       for (uint8_t x = 0; x < 8; ++x) leds[MOUTH_START + x] = CRGB(255, 65, 0);
     }
     FastLED.show();
