@@ -154,6 +154,17 @@ volatile int pendingMqttMode = -1;
 volatile int pendingMqttBrightness = -1;
 volatile int pendingMqttDisplay = -1;
 
+// Added in v1.4.0: automatic expression rotation and device diagnostics.
+bool autoCycleEnabled = false;
+uint32_t autoCycleIntervalMs = 15000;
+uint32_t lastAutoCycleAt = 0;
+uint32_t bootCount = 0;
+bool nightModeEnabled = false;
+uint8_t nightBrightnessCap = 12;
+
+constexpr uint32_t MIN_AUTO_CYCLE_MS = 5000;
+constexpr uint32_t MAX_AUTO_CYCLE_MS = 120000;
+
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 35;
 constexpr uint32_t FRAME_INTERVAL_MS = 30;
 constexpr uint32_t IMU_INTERVAL_MS = 20;
@@ -279,6 +290,13 @@ void loadSettings() {
     preferences.getBytes("facePx", customEyePixels, sizeof(customEyePixels));
     customEyePixelsEnabled = preferences.getBool("faceOn", false);
     batteryScale = constrain(preferences.getFloat("batteryScale", 1.0f), 0.5f, 1.5f);
+    autoCycleEnabled = preferences.getBool("autoCycle", false);
+    autoCycleIntervalMs = constrain(preferences.getUInt("cycleMs", 15000), MIN_AUTO_CYCLE_MS, MAX_AUTO_CYCLE_MS);
+    nightModeEnabled = preferences.getBool("night", false);
+    nightBrightnessCap = static_cast<uint8_t>(constrain(
+      preferences.getUChar("nightCap", 12), 1, HARD_BRIGHTNESS_LIMIT));
+    bootCount = preferences.getUInt("boots", 0) + 1;
+    preferences.putUInt("boots", bootCount);
 }
 
 void saveSettings() {
@@ -359,6 +377,9 @@ void handleDisplayPower(AsyncWebServerRequest *request) {
   request->send(200, "text/plain", displayEnabled ? "Display on" : "Display off");
 }
 
+// Forward declaration for the additive v1.4.0 status fields.
+String statusExtraJson();
+
 String statusJson() {
   uint32_t pickerRgb = savedModeColorEnabled[currentMode] ? savedModeColors[currentMode] : 0x5AFF96;
   if (!savedModeColorEnabled[currentMode]) {
@@ -399,8 +420,21 @@ String statusJson() {
                 ",\"mqtt\":" + String(mqttClient.connected() ? "true" : "false") +
                 ",\"fps\":" + String(framesPerSecond) +
                 ",\"uptime\":" + String((millis() - bootAt) / 1000) +
-                ",\"version\":\"" + FIRMWARE_VERSION_TEXT + "\"}";
+                ",\"version\":\"" + FIRMWARE_VERSION_TEXT + "\"}" +
+                statusExtraJson();
   return json;
+}
+
+constexpr char RELEASE_VERSION_TEXT[] = "1.4.0";
+
+String statusExtraJson() {
+  String extra = String(",\"autoCycle\":") + (autoCycleEnabled ? "true" : "false") +
+                 ",\"cycleMs\":" + String(autoCycleIntervalMs) +
+                 ",\"night\":" + String(nightModeEnabled ? "true" : "false") +
+                 ",\"nightCap\":" + String(nightBrightnessCap) +
+                 ",\"boots\":" + String(bootCount) +
+                 ",\"release\":\"" + RELEASE_VERSION_TEXT + "\"";
+  return extra;
 }
 
 void handleStatus(AsyncWebServerRequest *request) {
@@ -440,6 +474,19 @@ void handleSettings(AsyncWebServerRequest *request) {
     batteryVoltage = reference;
     batteryPercent = constrain((batteryVoltage - BATTERY_EMPTY_V) *
                                (100.0f / (BATTERY_FULL_V - BATTERY_EMPTY_V)), 0.0f, 100.0f);
+  }
+  if (requestHasArg(request, "autoCycle")) {
+    autoCycleEnabled = requestArg(request, "autoCycle") == "1";
+    lastAutoCycleAt = millis();
+  }
+  if (requestHasArg(request, "cycleMs")) {
+    autoCycleIntervalMs = constrain(static_cast<uint32_t>(requestArg(request, "cycleMs").toInt()),
+                                    MIN_AUTO_CYCLE_MS, MAX_AUTO_CYCLE_MS);
+    lastAutoCycleAt = millis();
+  }
+  if (requestHasArg(request, "night")) nightModeEnabled = requestArg(request, "night") == "1";
+  if (requestHasArg(request, "nightCap")) {
+    nightBrightnessCap = static_cast<uint8_t>(constrain(requestArg(request, "nightCap").toInt(), 1, 70));
   }
   saveSettings();
   request->send(200, "text/plain", "OK");
@@ -1091,6 +1138,21 @@ void updateGlitch(uint32_t now) {
     const bool lit = ((i * 13 + now / 35) % 11) < 4;
     leds[i] = lit ? (((i + now / 90) % 3 == 0) ? CRGB::White : CRGB::Red) : CRGB::Black;
   }
+}
+
+uint8_t effectiveBrightness() {
+  uint8_t allowed = brightnessCap;
+  if (nightModeEnabled) allowed = min(allowed, nightBrightnessCap);
+  if (batteryReady && batteryVoltage < BATTERY_CRITICAL_V) allowed = min<uint8_t>(allowed, 12);
+  return min(currentBrightness, allowed);
+}
+
+void updateAutoCycle(uint32_t now) {
+  if (!autoCycleEnabled || !displayEnabled || tiltOverride) return;
+  if (now - lastAutoCycleAt < autoCycleIntervalMs) return;
+  lastAutoCycleAt = now;
+  currentMode = (currentMode + 1) % MODE_COUNT;
+  saveSettings();
 }
 
 void setup() {

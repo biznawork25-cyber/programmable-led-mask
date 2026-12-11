@@ -44,6 +44,9 @@ A four-cell NiMH holder is nominally 4.8 V and may sag under LED load; it is not
 - Battery divider calibration uses a multimeter reading entered in the dashboard and stores a bounded scale correction in NVS. It calibrates the measurement, not NiMH state-of-charge chemistry.
 - A task watchdog reboots the MCU if the main loop stops making progress. The hardware brownout detector remains enabled; correct supply sag instead of disabling it.
 - GPIO 2 status LED: solid with a STA connection, slow blink in AP-only mode, fast blink when IMU or mic diagnostics report a fault. Board LED polarity/availability varies.
+- Auto-cycle rotates expressions at a saved interval (5-120 seconds), pausing while the display is off or a tilt glitch is active. Manual selection and presets remain available.
+- Night mode applies an additional output cap without raising the configured brightness ceiling. The Flutter companion app exposes both controls under Settings > Automation.
+- Status reports firmware `release` (1.4.0), boot count, auto-cycle, and night-mode state while keeping the legacy `version` field for compatibility.
 
 ## Arduino IDE
 
