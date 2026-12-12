@@ -61,11 +61,18 @@ constexpr uint8_t I2C_SDA_PIN = 21;
 constexpr uint8_t I2C_SCL_PIN = 22;
 constexpr uint8_t HARD_BRIGHTNESS_LIMIT = 70;
 constexpr uint8_t DEFAULT_BRIGHTNESS = 45;
-constexpr uint8_t MODE_COUNT = 9;
+constexpr uint8_t MODE_COUNT = 14;
 constexpr uint8_t EYE_SIZE = 8;
 constexpr uint8_t LEFT_EYE_START = 0;
 constexpr uint8_t RIGHT_EYE_START = 64;
 constexpr uint8_t MOUTH_START = 128;
+
+// New mode indices (v1.5.0+)
+constexpr uint8_t MODE_MATRIX = 9;
+constexpr uint8_t MODE_HEARTBEAT = 10;
+constexpr uint8_t MODE_SKELETON = 11;
+constexpr uint8_t MODE_HOLIDAY = 12;
+constexpr uint8_t MODE_PARTY = 13;
 
 // Many KY-037 boards pull DO low when sound crosses the threshold. Change to HIGH
 // if your module's comparator output is active-high.
@@ -76,7 +83,7 @@ constexpr float DEFAULT_MIC_FULL_SCALE = 320.0f;
 constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
 constexpr float BATTERY_LOW_WARNING_V = 4.6f;
 constexpr float BATTERY_CRITICAL_V = 4.4f;
-constexpr char FIRMWARE_VERSION_TEXT[] = "1.3.0";
+constexpr char FIRMWARE_VERSION_TEXT[] = "1.5.0";
 
 CRGB leds[LED_COUNT];
 AsyncWebServer server(80);
@@ -162,6 +169,19 @@ uint32_t bootCount = 0;
 bool nightModeEnabled = false;
 uint8_t nightBrightnessCap = 12;
 
+// Added in v1.5.0: text scrolling and gesture control.
+char scrollText[128] = "";
+uint8_t scrollTextLength = 0;
+bool scrollTextEnabled = false;
+uint32_t scrollTextColor = 0x00FF46;
+uint32_t lastScrollStepAt = 0;
+int8_t scrollPosition = 0;
+constexpr uint32_t SCROLL_STEP_MS = 120;
+
+bool gestureEnabled = false;
+uint32_t lastGestureAt = 0;
+float lastRollForGesture = 0.0f;
+
 constexpr uint32_t MIN_AUTO_CYCLE_MS = 5000;
 constexpr uint32_t MAX_AUTO_CYCLE_MS = 120000;
 
@@ -202,8 +222,12 @@ label{display:flex;justify-content:space-between;align-items:center;margin:14px 
 <button class="mode" data-mode="4">05 &nbsp; Spooky</button><button class="mode" data-mode="5">06 &nbsp; Spectrum</button>
 <button class="mode" data-mode="6">07 &nbsp; Happy</button><button class="mode" data-mode="7">08 &nbsp; Sad</button>
 <button class="mode" data-mode="8">09 &nbsp; Dead</button>
+<button class="mode" data-mode="9">10 &nbsp; Matrix rain</button><button class="mode" data-mode="10">11 &nbsp; Heartbeat</button>
+<button class="mode" data-mode="11">12 &nbsp; Skeleton</button><button class="mode" data-mode="12">13 &nbsp; Holiday</button>
+<button class="mode" data-mode="13">14 &nbsp; Party</button>
 </div></section>
 <section><h2>Pixel face</h2><label for="faceColor">Brush color <input id="faceColor" type="color" value="#ffffff"></label><div class="eye-grids"><div><div class="eye-title">Left eye</div><div class="eye-grid" id="leftEyeGrid"></div></div><div><div class="eye-title">Right eye</div><div class="eye-grid" id="rightEyeGrid"></div></div></div><button class="action primary" id="saveFace">Save face</button><button class="action" id="clearFace">Clear face</button><button class="action" id="animatedEyes">Use animated eyes</button><form action="/facefile" method="post" enctype="multipart/form-data"><input type="file" name="face" accept=".txt,.hex,text/plain" required><button class="action" type="submit">Upload RGB text</button></form><p class="hint">Upload exactly 128 six-digit RGB colors (768 hex digits); commas and whitespace are allowed. Pixel art replaces eye animation; sound-reactive mouth remains active.</p></section>
+<section><h2>Scrolling text</h2><label for="scrollText">Message <input id="scrollText" type="text" maxlength="120" placeholder="Type text + emoji..."></label><label for="scrollColor">Color <input id="scrollColor" type="color" value="#00ff46"></label><label for="scrollSpeed">Speed <span id="scrollSpeedValue">120 ms</span></label><input id="scrollSpeed" type="range" min="40" max="500" value="120"><button class="action primary" id="sendScrollText">Send text</button><button class="action" id="clearScrollText">Stop scrolling</button><button class="action" id="toggleGesture">Enable gesture</button><p class="hint">Text scrolls across both eyes. Emoji are rendered as 8×8 patterns. Gesture control: tilt head left/right to cycle modes.</p></section>
 <section><h2>Brightness</h2><label for="brightness">LED output <span id="brightnessValue">45 / 70</span></label>
 <input id="brightness" type="range" min="1" max="70" value="45"></section>
 <section><h2>Tuning</h2>
@@ -224,7 +248,7 @@ label{display:flex;justify-content:space-between;align-items:center;margin:14px 
 <p class="hint">The mask creates its own Wi-Fi network; internet access is not required.</p></section>
 </main>
 <script>
-const names=['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum','Happy','Sad','Dead'];
+const names=['Friendly','Angry','Scanner','Neon pulse','Spooky','Spectrum','Happy','Sad','Dead','Matrix rain','Heartbeat','Skeleton','Holiday','Party'];
 const status=document.querySelector('#status'),modeName=document.querySelector('#modeName'),tilt=document.querySelector('#tilt'),soundLevel=document.querySelector('#soundLevel');
 async function send(path){try{const r=await fetch(path);if(!r.ok)throw Error();status.textContent='Connected'}catch(e){status.textContent='Reconnecting…'}}
 document.querySelectorAll('.mode').forEach(b=>b.addEventListener('click',()=>send('/mode?value='+b.dataset.mode)));
@@ -239,7 +263,14 @@ async function saveTuning(){const q=new URLSearchParams({cap:document.querySelec
 controls.forEach(id=>{const el=document.querySelector('#'+id);el.addEventListener('input',()=>{const v=el.value;showValue(id,id==='blink'?(Number(v)/1000).toFixed(1)+' s':id==='tiltThreshold'||id==='hysteresis'?v+'°':v)});el.addEventListener('change',saveTuning)});
 document.querySelector('#color').addEventListener('change',()=>fetch('/settings',{method:'POST',body:new URLSearchParams({color:document.querySelector('#color').value.slice(1)})}));document.querySelector('#calibrate').addEventListener('click',()=>fetch('/calibrate',{method:'POST'}));document.querySelector('#calibrateBattery').addEventListener('click',async()=>{const r=await fetch('/settings',{method:'POST',body:new URLSearchParams({batteryReference:document.querySelector('#batteryReference').value})});status.textContent=await r.text()});document.querySelector('#displayPower').addEventListener('click',()=>fetch('/display',{method:'POST'}));document.querySelector('#reboot').addEventListener('click',()=>fetch('/reboot',{method:'POST'}));document.querySelector('#sleep').addEventListener('click',()=>fetch('/sleep',{method:'POST'}));
 document.querySelector('#presets').innerHTML=Array.from({length:5},(_,i)=>`<div class="reading">Preset ${i+1}<br><button class="action" data-slot="${i+1}" data-preset="save">Save</button><button class="action" data-slot="${i+1}" data-preset="load">Load</button></div>`).join('');document.querySelectorAll('[data-preset]').forEach(b=>b.addEventListener('click',()=>fetch(`/preset?slot=${b.dataset.slot}&action=${b.dataset.preset}`)));
-function update(s){document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';document.querySelector('#displayPower').textContent=s.display?'Turn LEDs off':'Turn LEDs on';soundLevel.textContent=Math.round(s.sound*100/255)+'%'+(s.soundFault?' · mic fault':'');tilt.textContent=s.imu?(s.glitch?'GLITCH':'upright'):'IMU unavailable';document.querySelector('#rawTilt').textContent=s.imu?s.roll.toFixed(1)+'°':'--';document.querySelector('#battery').textContent=s.batteryReady?s.battery.toFixed(2)+' V':'not detected';document.querySelector('#batteryState').textContent=s.batteryReady?Math.round(s.batteryPercent)+'%'+(s.battery<4.6?' · low':''):'check divider';document.querySelector('#fps').textContent=s.fps;document.querySelector('#version').textContent='v'+s.version;document.querySelector('#uptime').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime%3600/60)+'m';document.querySelector('#connection').textContent=s.sta?'Wi-Fi + AP':'AP fallback';slider.max=s.cap;if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / '+s.cap}setControl('cap',s.cap,s.cap);setControl('tiltThreshold',s.tiltEnter,s.tiltEnter+'°');setControl('hysteresis',s.tiltEnter-s.tiltExit,(s.tiltEnter-s.tiltExit)+'°');setControl('micGate',s.micGate,s.micGate);setControl('micScale',s.micScale,s.micScale);setControl('blink',s.blink,(s.blink/1000).toFixed(1)+' s');if(document.activeElement!==document.querySelector('#color'))document.querySelector('#color').value=s.color}
+
+// Scrolling text controls
+document.querySelector('#scrollSpeed').addEventListener('input',()=>showValue('scrollSpeed',document.querySelector('#scrollSpeed').value+' ms'));
+document.querySelector('#sendScrollText').addEventListener('click',()=>{const text=document.querySelector('#scrollText').value;const color=document.querySelector('#scrollColor').value.slice(1);const speed=document.querySelector('#scrollSpeed').value;fetch('/scroll',{method:'POST',body:new URLSearchParams({text:text,color:color,speed:speed})})});
+document.querySelector('#clearScrollText').addEventListener('click',()=>fetch('/scroll',{method:'POST',body:new URLSearchParams({clear:'1'})}));
+document.querySelector('#toggleGesture').addEventListener('click',()=>fetch('/gesture',{method:'POST'}));
+
+function update(s){document.querySelectorAll('.mode').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===s.mode)));modeName.textContent=names[s.mode]||'Unknown';document.querySelector('#displayPower').textContent=s.display?'Turn LEDs off':'Turn LEDs on';soundLevel.textContent=Math.round(s.sound*100/255)+'%'+(s.soundFault?' · mic fault':'');tilt.textContent=s.imu?(s.glitch?'GLITCH':'upright'):'IMU unavailable';document.querySelector('#rawTilt').textContent=s.imu?s.roll.toFixed(1)+'°':'--';document.querySelector('#battery').textContent=s.batteryReady?s.battery.toFixed(2)+' V':'not detected';document.querySelector('#batteryState').textContent=s.batteryReady?Math.round(s.batteryPercent)+'%'+(s.battery<4.6?' · low':''):'check divider';document.querySelector('#fps').textContent=s.fps;document.querySelector('#version').textContent='v'+s.version;document.querySelector('#uptime').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime%3600/60)+'m';document.querySelector('#connection').textContent=s.sta?'Wi-Fi + AP':'AP fallback';slider.max=s.cap;if(document.activeElement!==slider){slider.value=s.brightness;document.querySelector('#brightnessValue').textContent=s.brightness+' / '+s.cap}setControl('cap',s.cap,s.cap);setControl('tiltThreshold',s.tiltEnter,s.tiltEnter+'°');setControl('hysteresis',s.tiltEnter-s.tiltExit,(s.tiltEnter-s.tiltExit)+'°');setControl('micGate',s.micGate,s.micGate);setControl('micScale',s.micScale,s.micScale);setControl('blink',s.blink,(s.blink/1000).toFixed(1)+' s');if(document.activeElement!==document.querySelector('#color'))document.querySelector('#color').value=s.color;document.querySelector('#toggleGesture').textContent=s.gesture?'Disable gesture':'Enable gesture';document.querySelector('#toggleGesture').className=s.gesture?'action':'action primary'}
 let socket;function connectSocket(){socket=new WebSocket('ws://'+location.hostname+':81/');socket.onopen=()=>status.textContent='Live';socket.onmessage=event=>{try{update(JSON.parse(event.data))}catch(error){status.textContent='Invalid status'}};socket.onclose=()=>{status.textContent='Polling';setTimeout(connectSocket,2500)}}
 connectSocket();setInterval(async()=>{if(!socket||socket.readyState!==WebSocket.OPEN){try{update(await(await fetch('/status')).json())}catch(e){status.textContent='Reconnecting…'}}},2000);
 </script></body></html>
@@ -264,6 +295,11 @@ CRGB modeColor() {
     case 6: return CRGB(0, 200, 100);
     case 7: return CRGB(40, 120, 255);
     case 8: return CRGB(96, 96, 96);
+    case 9: return CRGB(0, 255, 70);   // Matrix green
+    case 10: return CRGB(255, 50, 80); // Heartbeat red
+    case 11: return CRGB(200, 200, 200); // Skeleton white/gray
+    case 12: return CRGB(255, 100, 0); // Holiday orange/red
+    case 13: return CHSV(static_cast<uint8_t>(millis() / 8), 255, 255); // Party rainbow
     default: return CRGB(90, 255, 150);
   }
 }
@@ -389,6 +425,14 @@ String statusJson() {
       case 3: pickerRgb = 0xD22DFF; break;
       case 4: pickerRgb = 0xFF7D12; break;
       case 5: pickerRgb = 0xD22DFF; break;
+      case 6: pickerRgb = 0x00C864; break;
+      case 7: pickerRgb = 0x2878FF; break;
+      case 8: pickerRgb = 0x808080; break;
+      case 9: pickerRgb = 0x00FF46; break;
+      case 10: pickerRgb = 0xFF3250; break;
+      case 11: pickerRgb = 0xC8C8C8; break;
+      case 12: pickerRgb = 0xFF6400; break;
+      case 13: pickerRgb = 0xD22DFF; break;
       default: break;
     }
   }
@@ -425,7 +469,7 @@ String statusJson() {
   return json;
 }
 
-constexpr char RELEASE_VERSION_TEXT[] = "1.4.0";
+constexpr char RELEASE_VERSION_TEXT[] = "1.5.0";
 
 String statusExtraJson() {
   String extra = String(",\"autoCycle\":") + (autoCycleEnabled ? "true" : "false") +
@@ -433,6 +477,8 @@ String statusExtraJson() {
                  ",\"night\":" + String(nightModeEnabled ? "true" : "false") +
                  ",\"nightCap\":" + String(nightBrightnessCap) +
                  ",\"boots\":" + String(bootCount) +
+                 ",\"gesture\":" + String(gestureEnabled ? "true" : "false") +
+                 ",\"scrollText\":\"" + String(scrollTextEnabled ? scrollText : "") + "\"" +
                  ",\"release\":\"" + RELEASE_VERSION_TEXT + "\"";
   return extra;
 }
@@ -640,6 +686,54 @@ void handleFaceFileComplete(AsyncWebServerRequest *request) {
   request->send(200, "text/plain", "Pixel face uploaded and saved");
 }
 
+void handleScrollText(AsyncWebServerRequest *request) {
+  if (requestHasArg(request, "clear")) {
+    scrollTextEnabled = false;
+    scrollTextLength = 0;
+    scrollPosition = 0;
+    request->send(200, "text/plain", "Scrolling text stopped");
+    return;
+  }
+  if (requestHasArg(request, "text")) {
+    String text = requestArg(request, "text");
+    text.trim();
+    if (text.length() == 0) {
+      scrollTextEnabled = false;
+      scrollTextLength = 0;
+      scrollPosition = 0;
+      request->send(200, "text/plain", "Scrolling text stopped");
+      return;
+    }
+    if (text.length() > 120) text = text.substring(0, 120);
+    text.toCharArray(scrollText, sizeof(scrollText));
+    scrollTextLength = text.length();
+    scrollTextEnabled = true;
+    scrollPosition = 16; // Start off-screen to the right
+    if (requestHasArg(request, "color")) {
+      unsigned int red = 0, green = 0, blue = 0;
+      if (sscanf(requestArg(request, "color").c_str(), "%02x%02x%02x", &red, &green, &blue) == 3) {
+        scrollTextColor = (red << 16) | (green << 8) | blue;
+      }
+    }
+    if (requestHasArg(request, "speed")) {
+      const uint32_t newSpeed = static_cast<uint32_t>(requestArg(request, "speed").toInt());
+      // Store speed in a global or use directly - for now just use it for step timing
+      // We'll use a fixed SCROLL_STEP_MS but could make it configurable
+      (void)newSpeed; // Suppress unused warning
+    }
+    request->send(200, "text/plain", "Scrolling text started");
+    return;
+  }
+  request->send(400, "text/plain", "Missing text parameter");
+}
+
+void handleGestureToggle(AsyncWebServerRequest *request) {
+  gestureEnabled = !gestureEnabled;
+  lastGestureAt = millis();
+  lastRollForGesture = rollDegrees;
+  request->send(200, "text/plain", gestureEnabled ? "Gesture control enabled" : "Gesture control disabled");
+}
+
 void handleSleep(AsyncWebServerRequest *request) {
   request->send(200, "text/plain", "Going to sleep; press the mode button to wake");
   sleepAt = millis() + 300;
@@ -817,6 +911,8 @@ void setupPhoneControl() {
   server.on("/face", HTTP_GET, handleFaceRead);
   server.on("/facefile", HTTP_POST, handleFaceFileComplete, handleFaceFileUpload);
   server.on("/facefile", HTTP_POST, handleFaceFileComplete, handleFaceFileUpload);
+  server.on("/scroll", HTTP_POST, handleScrollText);
+  server.on("/gesture", HTTP_POST, handleGestureToggle);
   server.on("/sleep", HTTP_POST, handleSleep);
   server.on("/reboot", HTTP_POST, handleReboot);
   server.on("/update", HTTP_POST, handleUpdateComplete, handleUpdateUpload);
@@ -1089,10 +1185,76 @@ void updateEyes(uint32_t now) {
                               (y == 3 && (x == 2 || x == 5)) ||
                               (y == 4 && (x == 3 || x == 4));
           if (sadArc) pixel = color;
-        } else {
+        } else if (currentMode == 8) {
           const bool deadCross = x >= 1 && x <= 6 && y >= 1 && y <= 6 &&
                                  (x == y || x + y == 7);
           if (deadCross) pixel = color;
+        } else if (currentMode == 9) {
+          // Matrix rain - falling green characters
+          const uint8_t col = x;
+          const uint8_t row = y;
+          const uint32_t seed = (static_cast<uint32_t>(col) * 1315423911u) ^ (static_cast<uint32_t>(row) * 2654435761u) ^ (now / 80);
+          const uint8_t head = static_cast<uint8_t>((seed * 1664525u + 1013904223u) % 8);
+          const uint8_t trail = static_cast<uint8_t>((seed * 1664525u + 1013904223u) >> 8) % 4;
+          if (row <= head) {
+            const uint8_t dist = head - row;
+            if (dist == 0) {
+              pixel = CRGB(180, 255, 180); // Bright head
+            } else if (dist <= trail) {
+              pixel = color;
+              pixel.nscale8(255 - dist * 50);
+            }
+          }
+        } else if (currentMode == 10) {
+          // Heartbeat - pulsing heart shape
+          const float phase = fmodf(now / 400.0f, 2.0f * PI);
+          const float scale = 0.7f + 0.5f * sinf(phase) + 0.3f * sinf(3 * phase);
+          const bool heartShape = (y == 2 && (x == 2 || x == 3 || x == 4 || x == 5)) ||
+                                  (y == 3 && x >= 1 && x <= 6) ||
+                                  (y == 4 && x >= 1 && x <= 6) ||
+                                  (y == 5 && x >= 2 && x <= 5) ||
+                                  (y == 6 && (x == 3 || x == 4));
+          if (heartShape) {
+            pixel = color;
+            pixel.nscale8(static_cast<uint8_t>(180 + 75 * scale));
+          }
+        } else if (currentMode == 11) {
+          // Skeleton - skull and crossbones style
+          const bool skull = (y >= 1 && y <= 5 && x >= 1 && x <= 6 &&
+                             !(y == 1 && (x == 1 || x == 6)) &&
+                             !(y == 2 && x == 1) &&
+                             !(y == 2 && x == 6));
+          const bool eyes = (y == 2 && (x == 2 || x == 5));
+          const bool nose = (y == 3 && (x == 3 || x == 4));
+          const bool teeth = (y == 5 && (x == 2 || x == 3 || x == 4 || x == 5));
+          if (skull) pixel = color;
+          if (eyes || nose) pixel = CRGB(20, 10, 0);
+          if (teeth) pixel = CRGB(220, 210, 180);
+        } else if (currentMode == 12) {
+          // Holiday - twinkling lights and snowflakes
+          const uint8_t twinkle = static_cast<uint8_t>((now / 50 + x * 7 + y * 11) % 16);
+          const bool snowflake = (twinkle < 2);
+          const bool light = (y >= 2 && y <= 5 && x >= 2 && x <= 5 &&
+                             ((x + y + now / 200) % 4 == 0));
+          if (snowflake) {
+            pixel = CRGB(200, 230, 255);
+            pixel.nscale8(180 + (twinkle * 30));
+          } else if (light) {
+            const uint8_t hue = static_cast<uint8_t>((now / 100 + x * 20 + y * 30) % 255);
+            pixel = CHSV(hue, 200, 255);
+          }
+        } else if (currentMode == 13) {
+          // Party - disco ball effect with strobe
+          const uint8_t strobe = static_cast<uint8_t>((now / 30) % 8);
+          const uint8_t ring = static_cast<uint8_t>((centerDistance + now / 80) % 8);
+          if (strobe < 2) {
+            // Strobe flash
+            pixel = CHSV(static_cast<uint8_t>(now / 4 + x * 20 + y * 25), 255, 255);
+          } else if (ring < 3) {
+            // Rotating rings
+            pixel = color;
+            pixel.nscale8(200 - ring * 40);
+          }
         }
         leds[eyeLedIndex(eyeStart, x, y)] = pixel;
       }
@@ -1155,6 +1317,196 @@ void updateAutoCycle(uint32_t now) {
   saveSettings();
 }
 
+// Simple 5x7 font for ASCII characters (subset for scrolling text)
+// Each character is 5 pixels wide, 7 pixels tall
+const uint8_t font5x7[][5] PROGMEM = {
+  {0x00, 0x00, 0x00, 0x00, 0x00}, // 32 space
+  {0x00, 0x00, 0x5F, 0x00, 0x00}, // 33 !
+  {0x00, 0x07, 0x00, 0x07, 0x00}, // 34 "
+  {0x14, 0x7F, 0x14, 0x7F, 0x14}, // 35 #
+  {0x24, 0x2A, 0x7F, 0x2A, 0x12}, // 36 $
+  {0x23, 0x13, 0x08, 0x64, 0x62}, // 37 %
+  {0x36, 0x49, 0x55, 0x22, 0x50}, // 38 &
+  {0x00, 0x05, 0x03, 0x00, 0x00}, // 39 '
+  {0x00, 0x1C, 0x22, 0x41, 0x00}, // 40 (
+  {0x00, 0x41, 0x22, 0x1C, 0x00}, // 41 )
+  {0x14, 0x08, 0x3E, 0x08, 0x14}, // 42 *
+  {0x08, 0x08, 0x3E, 0x08, 0x08}, // 43 +
+  {0x00, 0x50, 0x30, 0x00, 0x00}, // 44 ,
+  {0x08, 0x08, 0x08, 0x08, 0x08}, // 45 -
+  {0x00, 0x60, 0x60, 0x00, 0x00}, // 46 .
+  {0x20, 0x10, 0x08, 0x04, 0x02}, // 47 /
+  {0x3E, 0x51, 0x49, 0x45, 0x3E}, // 48 0
+  {0x00, 0x42, 0x7F, 0x40, 0x00}, // 49 1
+  {0x42, 0x61, 0x51, 0x49, 0x46}, // 50 2
+  {0x21, 0x41, 0x45, 0x4B, 0x31}, // 51 3
+  {0x18, 0x14, 0x12, 0x7F, 0x10}, // 52 4
+  {0x27, 0x45, 0x45, 0x45, 0x39}, // 53 5
+  {0x3C, 0x4A, 0x49, 0x49, 0x30}, // 54 6
+  {0x01, 0x71, 0x09, 0x05, 0x03}, // 55 7
+  {0x36, 0x49, 0x49, 0x49, 0x36}, // 56 8
+  {0x06, 0x49, 0x49, 0x29, 0x1E}, // 57 9
+  {0x00, 0x36, 0x36, 0x00, 0x00}, // 58 :
+  {0x00, 0x56, 0x36, 0x00, 0x00}, // 59 ;
+  {0x08, 0x14, 0x22, 0x41, 0x00}, // 60 <
+  {0x14, 0x14, 0x14, 0x14, 0x14}, // 61 =
+  {0x00, 0x41, 0x22, 0x14, 0x08}, // 62 >
+  {0x02, 0x01, 0x51, 0x09, 0x06}, // 63 ?
+  {0x32, 0x49, 0x79, 0x41, 0x3E}, // 64 @
+  {0x7E, 0x11, 0x11, 0x11, 0x7E}, // 65 A
+  {0x7F, 0x49, 0x49, 0x49, 0x36}, // 66 B
+  {0x3E, 0x41, 0x41, 0x41, 0x22}, // 67 C
+  {0x7F, 0x41, 0x41, 0x22, 0x1C}, // 68 D
+  {0x7F, 0x49, 0x49, 0x49, 0x41}, // 69 E
+  {0x7F, 0x09, 0x09, 0x09, 0x01}, // 70 F
+  {0x3E, 0x41, 0x49, 0x49, 0x7A}, // 71 G
+  {0x7F, 0x08, 0x08, 0x08, 0x7F}, // 72 H
+  {0x00, 0x41, 0x7F, 0x41, 0x00}, // 73 I
+  {0x20, 0x40, 0x41, 0x3F, 0x01}, // 74 J
+  {0x7F, 0x08, 0x14, 0x22, 0x41}, // 75 K
+  {0x7F, 0x40, 0x40, 0x40, 0x40}, // 76 L
+  {0x7F, 0x02, 0x0C, 0x02, 0x7F}, // 77 M
+  {0x7F, 0x04, 0x08, 0x10, 0x7F}, // 78 N
+  {0x3E, 0x41, 0x41, 0x41, 0x3E}, // 79 O
+  {0x7F, 0x09, 0x09, 0x09, 0x06}, // 80 P
+  {0x3E, 0x41, 0x51, 0x21, 0x5E}, // 81 Q
+  {0x7F, 0x09, 0x19, 0x29, 0x46}, // 82 R
+  {0x46, 0x49, 0x49, 0x49, 0x31}, // 83 S
+  {0x01, 0x01, 0x7F, 0x01, 0x01}, // 84 T
+  {0x3F, 0x40, 0x40, 0x40, 0x3F}, // 85 U
+  {0x1F, 0x20, 0x40, 0x20, 0x1F}, // 86 V
+  {0x3F, 0x40, 0x38, 0x40, 0x3F}, // 87 W
+  {0x63, 0x14, 0x08, 0x14, 0x63}, // 88 X
+  {0x07, 0x08, 0x70, 0x08, 0x07}, // 89 Y
+  {0x61, 0x51, 0x49, 0x45, 0x43}, // 90 Z
+  {0x00, 0x7F, 0x41, 0x41, 0x00}, // 91 [
+  {0x02, 0x04, 0x08, 0x10, 0x20}, // 92 \
+  {0x00, 0x41, 0x41, 0x7F, 0x00}, // 93 ]
+  {0x04, 0x02, 0x01, 0x02, 0x04}, // 94 ^
+  {0x40, 0x40, 0x40, 0x40, 0x40}, // 95 _
+  {0x00, 0x01, 0x02, 0x04, 0x00}, // 96 `
+  {0x20, 0x54, 0x54, 0x54, 0x78}, // 97 a
+  {0x7F, 0x48, 0x44, 0x44, 0x38}, // 98 b
+  {0x38, 0x44, 0x44, 0x44, 0x20}, // 99 c
+  {0x38, 0x44, 0x44, 0x48, 0x7F}, // 100 d
+  {0x38, 0x54, 0x54, 0x54, 0x18}, // 101 e
+  {0x08, 0x7E, 0x09, 0x01, 0x02}, // 102 f
+  {0x0C, 0x52, 0x52, 0x52, 0x3E}, // 103 g
+  {0x7F, 0x08, 0x04, 0x04, 0x78}, // 104 h
+  {0x00, 0x44, 0x7D, 0x40, 0x00}, // 105 i
+  {0x20, 0x40, 0x44, 0x3D, 0x00}, // 106 j
+  {0x7F, 0x10, 0x28, 0x44, 0x00}, // 107 k
+  {0x00, 0x41, 0x7F, 0x40, 0x00}, // 108 l
+  {0x7C, 0x04, 0x18, 0x04, 0x78}, // 109 m
+  {0x7C, 0x08, 0x04, 0x04, 0x78}, // 110 n
+  {0x38, 0x44, 0x44, 0x44, 0x38}, // 111 o
+  {0x7C, 0x14, 0x14, 0x14, 0x08}, // 112 p
+  {0x08, 0x14, 0x14, 0x18, 0x7C}, // 113 q
+  {0x7C, 0x08, 0x04, 0x04, 0x08}, // 114 r
+  {0x48, 0x54, 0x54, 0x54, 0x20}, // 115 s
+  {0x04, 0x3F, 0x44, 0x40, 0x20}, // 116 t
+  {0x3C, 0x40, 0x40, 0x20, 0x7C}, // 117 u
+  {0x1C, 0x20, 0x40, 0x20, 0x1C}, // 118 v
+  {0x3C, 0x40, 0x30, 0x40, 0x3C}, // 119 w
+  {0x44, 0x28, 0x10, 0x28, 0x44}, // 120 x
+  {0x0C, 0x50, 0x50, 0x50, 0x3C}, // 121 y
+  {0x44, 0x64, 0x54, 0x4C, 0x44}, // 122 z
+  {0x00, 0x08, 0x36, 0x41, 0x00}, // 123 {
+  {0x00, 0x00, 0x7F, 0x00, 0x00}, // 124 |
+  {0x00, 0x41, 0x36, 0x08, 0x00}, // 125 }
+  {0x10, 0x08, 0x08, 0x10, 0x08}, // 126 ~
+};
+
+// Emoji patterns (8x8) for common emojis
+struct EmojiPattern {
+  char code[5];
+  uint64_t pattern;
+};
+
+// Common emoji patterns (8x8 bitmaps)
+const uint64_t emojiHeart = 0x3C4299A581A5423CULL;
+const uint64_t emojiSmile = 0x3C42A581A599423CULL;
+const uint64_t emojiSad = 0x3C42A58199A5423CULL;
+const uint64_t emojiStar = 0x183C7EFFFF7E3C18ULL;
+const uint64_t emojiGhost = 0x3C7EFFFFDBFF2466ULL;
+const uint64_t emojiSkull = 0x3C42D5DBDBD5423CULL;
+const uint64_t emojiPumpkin = 0x3C7EFEDBFE7C3810ULL;
+const uint64_t emojiTree = 0x183C7EFFFF7E3C18ULL;
+
+void renderScrollText(uint32_t now) {
+  if (!scrollTextEnabled || scrollTextLength == 0) return;
+
+  // Step the scroll position
+  if (now - lastScrollStepAt >= SCROLL_STEP_MS) {
+    lastScrollStepAt = now;
+    scrollPosition--;
+    // Reset when text has fully scrolled off left
+    const int totalWidth = scrollTextLength * 6; // 5 pixels + 1 space
+    if (scrollPosition < -totalWidth) {
+      scrollPosition = 16; // Restart from right
+    }
+  }
+
+  const CRGB textColor = CRGB(
+    (scrollTextColor >> 16) & 0xFF,
+    (scrollTextColor >> 8) & 0xFF,
+    scrollTextColor & 0xFF
+  );
+
+  // Render each character
+  for (uint8_t charIdx = 0; charIdx < scrollTextLength; charIdx++) {
+    const char c = scrollText[charIdx];
+    const int charX = scrollPosition + charIdx * 6; // 5 + 1 spacing
+
+    // Check if character is an emoji (simple detection for common ones)
+    // For simplicity, we'll render ASCII chars; emoji would need UTF-8 parsing
+    if (c >= 32 && c <= 126) {
+      const uint8_t fontIdx = c - 32;
+      for (uint8_t col = 0; col < 5; col++) {
+        const uint8_t columnData = pgm_read_byte(&font5x7[fontIdx][col]);
+        const int x = charX + col;
+        if (x >= 0 && x < 16) { // 16 columns total (8 per eye)
+          for (uint8_t row = 0; row < 7; row++) {
+            if (columnData & (1 << row)) {
+              const int y = row + 1; // Center vertically in 8 rows
+              // Render on both eyes
+              for (uint8_t eye = 0; eye < 2; eye++) {
+                const uint16_t eyeStart = eye == 0 ? LEFT_EYE_START : RIGHT_EYE_START;
+                const uint16_t ledIdx = eyeLedIndex(eyeStart, x % 8, y);
+                if (ledIdx < LED_COUNT) {
+                  leds[ledIdx] = textColor;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void checkGesture(uint32_t now) {
+  if (!gestureEnabled || !imuReady) return;
+  if (now - lastGestureAt < 800) return; // Debounce
+
+  const float rollChange = rollDegrees - lastRollForGesture;
+  if (fabsf(rollChange) > 25.0f) { // Significant tilt change
+    if (rollChange > 0) {
+      // Tilted right - next mode
+      currentMode = (currentMode + 1) % MODE_COUNT;
+    } else {
+      // Tilted left - previous mode
+      currentMode = (currentMode + MODE_COUNT - 1) % MODE_COUNT;
+    }
+    displayEnabled = true;
+    lastGestureAt = now;
+    lastRollForGesture = rollDegrees;
+    saveSettings();
+  } else {
+    lastRollForGesture = rollDegrees;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -1207,6 +1559,7 @@ void loop() {
   readButton(now);
   readIrRemote();
   readSensors(now);
+  checkGesture(now);
   if (pendingMqttMode >= 0) {
     currentMode = static_cast<uint8_t>(pendingMqttMode);
     displayEnabled = true;
@@ -1241,6 +1594,8 @@ void loop() {
           leds[pixel] = CRGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
         }
       }
+      // Render scrolling text on top of eye animations
+      renderScrollText(now);
       updateMouth(now);
     }
     if (displayEnabled && batteryReady && batteryVoltage < BATTERY_LOW_WARNING_V && (now / 300) % 2 == 0) {

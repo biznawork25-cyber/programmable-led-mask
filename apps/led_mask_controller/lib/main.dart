@@ -23,6 +23,11 @@ const _brushPalette = <Color>[
   Colors.black,
 ];
 
+const _emojiOptions = <String>[
+  '❤️', '😀', '😢', '⭐', '👻', '💀', '🎃', '🎄',
+  '🎉', '🔥', '⚡', '💎', '🌈', '☀️', '🌙', '☕',
+];
+
 class MaskControllerApp extends StatelessWidget {
   const MaskControllerApp({super.key});
 
@@ -216,7 +221,7 @@ class _MaskHomeState extends State<MaskHome> {
         children: [
           _connectionPanel(),
           const SizedBox(height: 18),
-          _sectionHeader('Expression', 'Nine faces · tap to apply'),
+          _sectionHeader('Expression', '14 faces · tap to apply'),
           const SizedBox(height: 10),
           LayoutBuilder(builder: (context, constraints) {
             final columns = constraints.maxWidth > 680 ? 3 : 2;
@@ -256,6 +261,20 @@ class _MaskHomeState extends State<MaskHome> {
             onChanged: _client.connected ? (value) => setState(() => _brightness = value.round()) : null,
             onChangeEnd: _client.connected ? (value) => _act(() => _client.setBrightness(value.round())) : null,
           ),
+          const SizedBox(height: 22),
+          _sectionHeader('Scrolling text', 'Type a message to scroll across the mask'),
+          const SizedBox(height: 10),
+          _scrollTextPanel(),
+          const SizedBox(height: 22),
+          _sectionHeader('Gesture control', _client.status.gesture ? 'Enabled · tilt head to switch modes' : 'Disabled'),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, children: [
+            FilledButton.icon(
+              onPressed: _client.connected ? () => _act(() => _client.toggleGesture(), success: _client.status.gesture ? 'Gesture disabled' : 'Gesture enabled') : null,
+              icon: Icon(_client.status.gesture ? Icons.gesture : Icons.gesture_outlined),
+              label: Text(_client.status.gesture ? 'Disable gesture' : 'Enable gesture'),
+            ),
+          ]),
           const SizedBox(height: 14),
           _sectionHeader('Live sensors', _client.liveSocket ? 'Live update' : 'Polling'),
           const SizedBox(height: 10),
@@ -283,6 +302,117 @@ class _MaskHomeState extends State<MaskHome> {
           ],
         ],
       );
+
+  Widget _scrollTextPanel() {
+    final s = _client.status;
+    final TextEditingController textController = TextEditingController(text: s.scrollText);
+    Color scrollColor = _parseColor(s.color);
+    int scrollSpeed = 120;
+
+    return StatefulBuilder(builder: (context, setState) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(
+            child: TextField(
+              controller: textController,
+              maxLength: 120,
+              decoration: const InputDecoration(
+                labelText: 'Message',
+                hintText: 'Type text + emoji...',
+                counterText: '',
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          IconButton(
+            tooltip: 'Pick color',
+            onPressed: () async {
+              final picked = await showDialog<Color>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  backgroundColor: _surface,
+                  title: const Text('Scroll text color'),
+                  content: SingleChildScrollView(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: _brushPalette.map((c) => InkWell(
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: () => Navigator.pop(context, c),
+                        child: Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: c,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: c == scrollColor ? _accent : Colors.white24,
+                              width: c == scrollColor ? 3 : 1,
+                            ),
+                          ),
+                        ),
+                      )).toList(),
+                    ),
+                  ),
+                ),
+              );
+              if (picked != null) setState(() => scrollColor = picked);
+            },
+            icon: Icon(Icons.palette_outlined, color: scrollColor),
+          ),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          Text('Speed: ${scrollSpeed}ms', style: const TextStyle(color: _muted)),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Slider(
+              min: 40,
+              max: 500,
+              value: scrollSpeed.toDouble(),
+              onChanged: (v) => setState(() => scrollSpeed = v.round()),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          FilledButton.icon(
+            onPressed: _client.connected && textController.text.isNotEmpty
+                ? () => _act(
+                      () => _client.sendScrollText(
+                        text: textController.text,
+                        color: _rgbHex(scrollColor),
+                        speed: scrollSpeed,
+                      ),
+                      success: 'Text sent to mask',
+                    )
+                : null,
+            icon: const Icon(Icons.send_outlined),
+            label: const Text('Send text'),
+          ),
+          OutlinedButton.icon(
+            onPressed: _client.connected && s.scrollText.isNotEmpty
+                ? () => _act(() => _client.stopScrollText(), success: 'Scrolling stopped')
+                : null,
+            icon: const Icon(Icons.stop_outlined),
+            label: const Text('Stop'),
+          ),
+        ]),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, runSpacing: 4, children: _emojiOptions.map((emoji) => InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () {
+            textController.text += emoji;
+            setState(() {});
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(emoji, style: const TextStyle(fontSize: 20)),
+          ),
+        )).toList()),
+      ]);
+    });
+  }
 
   Widget _connectionPanel() => Card(
         child: Padding(
@@ -458,6 +588,11 @@ class _MaskHomeState extends State<MaskHome> {
         6 => Icons.sentiment_satisfied,
         7 => Icons.sentiment_dissatisfied,
         8 => Icons.close,
+        9 => Icons.code,          // Matrix rain
+        10 => Icons.favorite,     // Heartbeat
+        11 => Icons.science,      // Skeleton
+        12 => Icons.celebration,  // Holiday
+        13 => Icons.music_note,   // Party
         _ => Icons.visibility,
       };
 
@@ -470,6 +605,12 @@ class _MaskHomeState extends State<MaskHome> {
 
   Color _colorFromHex(String value) {
     final parsed = int.tryParse(value, radix: 16) ?? 0;
+    return Color(0xFF000000 | parsed);
+  }
+
+  Color _parseColor(String hex) {
+    final cleaned = hex.replaceAll('#', '');
+    final parsed = int.tryParse(cleaned, radix: 16) ?? 0x5AFF96;
     return Color(0xFF000000 | parsed);
   }
 }

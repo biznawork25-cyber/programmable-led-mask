@@ -34,6 +34,8 @@ class MaskStatus {
     this.night = false,
     this.nightCap = 12,
     this.boots = 0,
+    this.gesture = false,
+    this.scrollText = '',
   });
 
   final int mode;
@@ -64,6 +66,8 @@ class MaskStatus {
   final bool night;
   final int nightCap;
   final int boots;
+  final bool gesture;
+  final String scrollText;
 
   factory MaskStatus.fromJson(Map<String, dynamic> json) => MaskStatus(
         mode: _asInt(json['mode'], 0),
@@ -94,6 +98,8 @@ class MaskStatus {
         night: json['night'] == true,
         nightCap: _asInt(json['nightCap'], 12),
         boots: _asInt(json['boots'], 0),
+        gesture: json['gesture'] == true,
+        scrollText: json['scrollText']?.toString() ?? '',
       );
 }
 
@@ -115,6 +121,11 @@ class MaskClient extends ChangeNotifier {
     'Happy',
     'Sad',
     'Dead',
+    'Matrix rain',
+    'Heartbeat',
+    'Skeleton',
+    'Holiday',
+    'Party',
   ];
 
   final HttpClient _httpClient = HttpClient();
@@ -300,6 +311,24 @@ class MaskClient extends ChangeNotifier {
   }
 
   Future<void> useAnimatedEyes() async => _request('POST', '/face', query: {'reset': '1'});
+
+  Future<void> sendScrollText({
+    required String text,
+    required String color,
+    required int speed,
+  }) async => _request(
+        'POST',
+        '/scroll',
+        form: {'text': text, 'color': color, 'speed': '$speed'},
+      );
+
+  Future<void> stopScrollText() async => _request(
+        'POST',
+        '/scroll',
+        form: {'clear': '1'},
+      );
+
+  Future<void> toggleGesture() async => _request('POST', '/gesture');
 
   Future<void> reboot() async => _request('POST', '/reboot');
 
