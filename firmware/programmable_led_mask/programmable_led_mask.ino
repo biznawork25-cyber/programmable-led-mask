@@ -83,7 +83,7 @@ constexpr float DEFAULT_MIC_FULL_SCALE = 320.0f;
 constexpr float BATTERY_DIVIDER_RATIO = 2.0f;
 constexpr float BATTERY_LOW_WARNING_V = 4.6f;
 constexpr float BATTERY_CRITICAL_V = 4.4f;
-constexpr char FIRMWARE_VERSION_TEXT[] = "1.5.0";
+constexpr char FIRMWARE_VERSION_TEXT[] = "1.5.1";
 
 CRGB leds[LED_COUNT];
 AsyncWebServer server(80);
@@ -469,7 +469,7 @@ String statusJson() {
   return json;
 }
 
-constexpr char RELEASE_VERSION_TEXT[] = "1.5.0";
+constexpr char RELEASE_VERSION_TEXT[] = "1.5.1";
 
 String statusExtraJson() {
   String extra = String(",\"autoCycle\":") + (autoCycleEnabled ? "true" : "false") +

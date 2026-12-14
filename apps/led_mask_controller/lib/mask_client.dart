@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:image/image.dart' as img;
 
 class MaskStatus {
   const MaskStatus({
@@ -329,6 +331,31 @@ class MaskClient extends ChangeNotifier {
       );
 
   Future<void> toggleGesture() async => _request('POST', '/gesture');
+
+  /// Converts an image to 128 RGB pixels (8x8 per eye) and uploads it.
+  /// The image is resized to 16x8 (2 eyes side by side) and each pixel is converted to RGB hex.
+  Future<void> uploadImageAsPixelFace(XFile imageFile) async {
+    final bytes = await imageFile.readAsBytes();
+    final image = img.decodeImage(bytes);
+    if (image == null) throw Exception('Failed to decode image');
+
+    // Resize to 16x8 (8x8 per eye)
+    final resized = img.copyResize(image, width: 16, height: 8);
+    final colors = <String>[];
+
+    for (int y = 0; y < 8; y++) {
+      for (int x = 0; x < 16; x++) {
+        final pixel = resized.getPixel(x, y);
+        final r = (pixel.r * 255).round() & 0xFF;
+        final g = (pixel.g * 255).round() & 0xFF;
+        final b = (pixel.b * 255).round() & 0xFF;
+        colors.add('${r.toRadixString(16).padLeft(2, '0')}${g.toRadixString(16).padLeft(2, '0')}${b.toRadixString(16).padLeft(2, '0')}');
+      }
+    }
+
+    if (colors.length != 128) throw Exception('Converted image must have 128 pixels');
+    await savePixelFace(colors);
+  }
 
   Future<void> reboot() async => _request('POST', '/reboot');
 

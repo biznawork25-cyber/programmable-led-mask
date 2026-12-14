@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import 'mask_client.dart';
 
@@ -483,7 +485,51 @@ class _MaskHomeState extends State<MaskHome> {
             OutlinedButton(onPressed: _client.connected ? () => _act(_client.useAnimatedEyes, success: 'Animated eyes enabled') : null, child: const Text('Use animated eyes')),
             TextButton(onPressed: () => setState(() => _facePixels.fillRange(0, _facePixels.length, '000000')), child: const Text('Clear editor')),
           ]),
+          const SizedBox(height: 24),
+          _sectionHeader('Photo to pixels', 'Upload a photo/logo · auto-resized to 16×8'),
+          const SizedBox(height: 10),
+          _photoUploadPanel(),
         ],
+      );
+
+  Future<void> _pickAndUploadImage() async {
+    final picker = ImagePicker();
+    final XFile? image = await picker.pickImage(
+      source: ImageSource.gallery,
+      maxWidth: 512,
+      maxHeight: 512,
+      imageQuality: 80,
+    );
+    if (image == null) return;
+
+    try {
+      await _act(
+        () => _client.uploadImageAsPixelFace(image),
+        success: 'Photo converted & uploaded',
+      );
+      // Reload the face to show in editor
+      final pixels = await _client.loadPixelFace();
+      if (pixels != null && mounted) setState(() => _facePixels.setAll(0, pixels));
+    } catch (e) {
+      if (mounted) _notice('Failed to convert image: $e', isError: true);
+    }
+  }
+
+  Widget _photoUploadPanel() => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Select an image from your gallery. It will be resized to 16×8 (8×8 per eye) and converted to pixel art.', style: TextStyle(color: _muted, fontSize: 13)),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _client.connected ? _pickAndUploadImage : null,
+              icon: const Icon(Icons.photo_library_outlined),
+              label: const Text('Choose from gallery'),
+            ),
+            const SizedBox(height: 8),
+            const Text('Tip: High-contrast images work best. Simple logos/icons give cleaner results.', style: TextStyle(color: _muted, fontSize: 11)),
+          ]),
+        ),
       );
 
   Widget _eyeGrid(int start, String label, double cellSize) => Column(
