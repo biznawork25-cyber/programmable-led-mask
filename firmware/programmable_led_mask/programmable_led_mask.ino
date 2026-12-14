@@ -910,7 +910,6 @@ void setupPhoneControl() {
   server.on("/face", HTTP_POST, handleFace);
   server.on("/face", HTTP_GET, handleFaceRead);
   server.on("/facefile", HTTP_POST, handleFaceFileComplete, handleFaceFileUpload);
-  server.on("/facefile", HTTP_POST, handleFaceFileComplete, handleFaceFileUpload);
   server.on("/scroll", HTTP_POST, handleScrollText);
   server.on("/gesture", HTTP_POST, handleGestureToggle);
   server.on("/sleep", HTTP_POST, handleSleep);
